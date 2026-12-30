@@ -57,17 +57,16 @@
         "status": { "enum": ["active", "withdrawn"] },
         "withdrawn_reason": { "type": "string", "minLength": 1 },
         "bundles": {
-          "description": "Components inside the archive. sha256 is of the bundled binary file, not of its release archive.",
+          "description": "Components inside the archive. Their files must equal those of the named release listed in that product's manifests for the same platform.",
           "type": "array",
           "maxItems": 1,
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["product", "version", "sha256"],
+            "required": ["product", "version"],
             "properties": {
               "product": { "const": "sis" },
-              "version": { "$ref": "#/$defs/version" },
-              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+              "version": { "$ref": "#/$defs/version" }
             }
           }
         }

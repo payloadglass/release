@@ -72,20 +72,35 @@ def cross_channel_errors(manifests):
 
 
 def bundle_errors(products):
-    """A bundled component must be a version that component's manifests list. products: {product: {channel: manifest}}."""
-    released = {
-        (product, e["version"]) for product, manifests in products.items()
-        for manifest in manifests.values() for e in manifest["entries"]
-    }
-    return [
-        f"manifests/{product}/{channel}.json: {e['version']} bundles {b['product']} {b['version']}, "
-        f"which no {b['product']} manifest lists"
-        for product, manifests in sorted(products.items())
-        for channel, manifest in sorted(manifests.items())
-        for e in manifest["entries"]
-        for b in e.get("bundles", [])
-        if (b["product"], b["version"]) not in released
-    ]
+    """A bundle must name a release its product lists for that platform, and an active one a release
+    that is not withdrawn. products: {product: {channel: manifest}}."""
+    errors = []
+    for product, manifests in sorted(products.items()):
+        for channel, manifest in sorted(manifests.items()):
+            for entry in manifest["entries"]:
+                for bundle in entry.get("bundles", []):
+                    label = f"manifests/{product}/{channel}.json: {entry['version']} {entry['platform']}"
+                    what = f"{bundle['product']} {bundle['version']}"
+                    # The universal macOS build serves both architectures.
+                    platforms = [entry["platform"]]
+                    if entry["platform"].endswith("-apple-darwin"):
+                        platforms.append("universal-apple-darwin")
+                    all_entries = [
+                        e for m in products.get(bundle["product"], {}).values() for e in m["entries"]
+                    ]
+                    listed = [
+                        e for e in all_entries
+                        if e["version"] == bundle["version"] and e["platform"] in platforms
+                    ]
+                    if not listed:
+                        errors.append(f"{label}: no {bundle['product']} manifest lists {what} for this platform")
+                        continue
+                    withdrawn = {e["sha256"] for e in all_entries if e["status"] != "active"}
+                    if entry["status"] == "active" and any(
+                        e["status"] != "active" or e["sha256"] in withdrawn for e in listed
+                    ):
+                        errors.append(f"{label}: active, but bundles {what} which is withdrawn")
+    return errors
 
 
 def history_errors(old, new):

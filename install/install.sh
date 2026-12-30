@@ -68,6 +68,66 @@ check_version() {
   [ "$status" = 0 ] && [ "$says" = "$3" ] || die "$2 --version in the archive does not print \"$2 $3\""
 }
 
+# verified_download <file> <url> <sha256> <source_ref>: the checks every downloaded release passes.
+verified_download() {
+  fetch "$1" "$2" || die "could not download $2"
+  actual="$($hash_cmd "$1" | awk '{ print $1 }')"
+  [ "$actual" = "$3" ] || die "sha256 mismatch for ${1##*/} (manifest $3, download $actual)"
+  if [ "$skip_attestation" = 1 ]; then
+    echo "WARNING: attestation NOT verified (--insecure-skip-attestation-check)" >&2
+  else
+    gh attestation verify "$1" --repo "$REPO" --signer-workflow "$SIGNER" --source-ref "$4" >/dev/null ||
+      die "attestation verification failed for ${1##*/} (missing, not from $4, or gh is not logged in or too old)"
+  fi
+}
+
+# unpack <archive> <out> <root executables> <optional executables>
+# The whole archive must be harmless; only the named executables are taken from it.
+unpack() {
+  python3 -I - "$1" "$2" "$3" "$4" <<'PY' || die "unusable archive"
+import os, shutil, sys, tarfile
+
+archive, out, bin_files, private_files = sys.argv[1:]
+
+
+def refuse(message):
+    sys.exit(f"Error: {message}")
+
+
+wanted_bin, wanted_private, found = bin_files.split(), private_files.split(), {}
+with tarfile.open(archive, "r:gz") as tar:
+    for member in tar.getmembers():
+        parts = [p for p in member.name.split("/") if p not in ("", ".")]
+        if member.name.startswith("/"):
+            refuse(f"absolute path in archive: {member.name!r}")
+        if ".." in parts:
+            refuse(f"parent traversal in archive: {member.name!r}")
+        if member.isdir():
+            continue
+        if not member.isfile() or not parts:
+            refuse(f"link or special file in archive: {member.name!r}")
+        base = parts[-1]
+        if len(parts) == 1 and base in wanted_bin:
+            slot = ("bin", base)
+        elif base in wanted_private:
+            slot = ("private", base)
+        else:
+            continue
+        if slot in found:
+            refuse(f"two files in the archive claim to be {base}")
+        found[slot] = member
+    for name in wanted_bin:
+        if ("bin", name) not in found:
+            refuse(f"archive has no {name} at its root")
+    for (kind, name), member in found.items():
+        target = os.path.join(out, kind, name)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with tar.extractfile(member) as source, open(target, "wb") as handle:
+            shutil.copyfileobj(source, handle)
+        os.chmod(target, 0o755)
+PY
+}
+
 main() {
   product="" channel="" version="" allow_downgrade=0 skip_attestation=0
   dir="${HOME:-}/.local/bin"
@@ -98,6 +158,7 @@ main() {
     *) usage >&2; die "name a channel: stable, preview or evaluation" ;;
   esac
   version="${version#v}"
+  case "$dir" in -*) dir="./$dir" ;; esac
 
   case "$(uname -s)/$(uname -m)" in
     Linux/x86_64 | Linux/amd64) platform="x86_64-unknown-linux-gnu" ;;
@@ -137,10 +198,15 @@ main() {
 
   # Installer state lives inside the install directory and must not be someone else's to change.
   state="$dir/.payloadglass/$product"
-  python3 -I - "$dir/.payloadglass" "$state" "$state/sis" "$state/version" <<'PY' || die "refusing to use the installer state in $dir/.payloadglass"
+  python3 -I - "$dir" "$dir/.payloadglass" "$state" "$state/sis" "$state/version" <<'PY' || die "refusing to install into $dir"
 import os, stat, sys
 
-paths = sys.argv[1:]
+directory, *paths = sys.argv[1:]
+try:
+    if os.stat(directory).st_mode & 0o022:
+        sys.exit(f"Error: the install directory {directory} is writable by group or others (chmod go-w it)")
+except FileNotFoundError:
+    pass
 for index, path in enumerate(paths):
     try:
         info = os.lstat(path)
@@ -189,6 +255,49 @@ def key(version):
     return (tuple(int(match.group(i)) for i in (1, 2, 3)), 0 if pre else 1, ids)
 
 
+def check_withdrawn(product, version, platform, entry, manifests, channel):
+    """No channel may have withdrawn this release or its bytes, or bind it to other bytes."""
+    for name, manifest in manifests.items():
+        for other in manifest["entries"]:
+            if (other["version"], other["platform"]) != (version, platform):
+                continue
+            if other["status"] != "active":
+                refuse(f"{product} {version} is {other['status']} in {name}: {other.get('withdrawn_reason', '')}")
+            if (other["asset_name"], other["sha256"], other.get("bundles", [])) != (
+                    entry["asset_name"], entry["sha256"], entry.get("bundles", [])):
+                refuse(f"channels disagree about the bytes of {product} {version}: {channel} and {name}")
+    # Withdrawn bytes stay withdrawn under any version, platform alias or channel.
+    for name, manifest in manifests.items():
+        for other in manifest["entries"]:
+            if other["status"] != "active" and other["sha256"] == entry["sha256"]:
+                refuse(f"these {product} bytes were withdrawn in {name} as {other['version']} {other['platform']}")
+
+
+def check_binding(entry, product, channel, version):
+    """The entry names this product and channel, and its file, URL and attestation belong to this version."""
+    tag = f"{product}-v{version}"
+    name = entry["asset_name"]
+    if (entry["product"], entry["channel"]) != (product, channel):
+        refuse("entry is bound to another product or channel")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) or not name.endswith(".tar.gz"):
+        refuse(f"unusable asset name: {name}")
+    if entry["url"] != f"https://github.com/payloadglass/release/releases/download/{tag}/{name}":
+        refuse(f"entry url is not the release asset {name} under tag {tag}")
+    if not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]):
+        refuse("entry has a malformed sha256")
+    expected = {
+        "repo": "payloadglass/release",
+        "signer_workflow": "payloadglass/release/.github/workflows/attest.yml",
+        "source_ref": f"refs/tags/{tag}",
+    }
+    if entry["attestation"] != expected:
+        refuse("entry has no attestation reference bound to this release")
+
+
+def asset(entry):
+    return (entry["asset_name"], entry["url"], entry["sha256"], entry["attestation"]["source_ref"])
+
+
 try:
     manifests = {}
     for name in channels.split():
@@ -212,59 +321,40 @@ try:
         refuse(f"{product} {channel} has no single entry for {version} on {platforms}")
     entry = matches[0]
     bundles = entry.get("bundles", [])
-    for name, manifest in manifests.items():
-        for other in manifest["entries"]:
-            if (other["version"], other["platform"]) != (version, platform):
-                continue
-            if other["status"] != "active":
-                refuse(f"{product} {version} is {other['status']} in {name}: {other.get('withdrawn_reason', '')}")
-            if (other["asset_name"], other["sha256"], other.get("bundles", [])) != (entry["asset_name"], entry["sha256"], bundles):
-                refuse(f"channels disagree about the bytes of {product} {version}: {channel} and {name}")
-    # Withdrawn bytes stay withdrawn under any version, platform alias or channel.
-    for name, manifest in manifests.items():
-        for other in manifest["entries"]:
-            if other["status"] != "active" and other["sha256"] == entry["sha256"]:
-                refuse(f"these bytes were withdrawn in {name} as {other['version']} {other['platform']}")
+    check_withdrawn(product, version, platform, entry, manifests, channel)
+    check_binding(entry, product, channel, version)
+
     bundle = None
     if bundles:
         if product != "estate" or len(bundles) != 1 or bundles[0]["product"] != "sis":
             refuse("only an estate entry may bundle, and only one sis")
-        bundle = bundles[0]
-        if key(bundle["version"]) is None or not re.fullmatch(r"[0-9a-f]{64}", bundle["sha256"]):
-            refuse("the bundled sis has a malformed version or sha256")
-        released = []
+        bundled = bundles[0]["version"]
+        if key(bundled) is None:
+            refuse("the bundled sis has a malformed version")
+        sis = {}
         for name in channels.split():
             try:
                 with open(f"{directory}/sis-{name}.json", encoding="utf-8") as handle:
-                    other = json.load(handle)
+                    sis[name] = json.load(handle)
             except OSError:
                 refuse(f"could not fetch the sis {name} manifest to check the bundled sis")
-            if (other["product"], other["channel"]) != ("sis", name):
+            if (sis[name]["product"], sis[name]["channel"]) != ("sis", name):
                 refuse(f"the sis {name} manifest header names another product or channel")
-            released += [(name, e) for e in other["entries"] if e["version"] == bundle["version"]]
-        if not released:
-            refuse(f"the bundled sis {bundle['version']} is not in any sis manifest")
-        for name, other in released:
+        # The universal macOS build serves both architectures.
+        wanted_platforms = [platform] + (["universal-apple-darwin"] if platform.endswith("-apple-darwin") else [])
+        listed = [
+            (p, name, e) for p in wanted_platforms for name, m in sis.items() for e in m["entries"]
+            if (e["version"], e["platform"]) == (bundled, p)
+        ]
+        if not listed:
+            refuse(f"no sis manifest lists sis {bundled} for {platform}")
+        for p, name, other in listed:
             if other["status"] != "active":
-                refuse(f"the bundled sis {bundle['version']} is withdrawn in sis {name}")
-    tag = f"{product}-v{version}"
-    name = entry["asset_name"]
-    if (entry["product"], entry["channel"]) != (product, channel):
-        refuse("entry is bound to another product or channel")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) or not name.endswith(".tar.gz"):
-        refuse(f"unusable asset name: {name}")
-    url = f"https://github.com/payloadglass/release/releases/download/{tag}/{name}"
-    if entry["url"] != url:
-        refuse(f"entry url is not the release asset {name} under tag {tag}")
-    if not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]):
-        refuse("entry has a malformed sha256")
-    expected = {
-        "repo": "payloadglass/release",
-        "signer_workflow": "payloadglass/release/.github/workflows/attest.yml",
-        "source_ref": f"refs/tags/{tag}",
-    }
-    if entry["attestation"] != expected:
-        refuse("entry has no attestation reference bound to this release")
+                refuse(f"the bundled sis {bundled} is withdrawn in sis {name}")
+        source_platform, source_channel, source = listed[0]
+        check_withdrawn("sis", bundled, source_platform, source, sis, source_channel)
+        check_binding(source, "sis", source_channel, bundled)
+        bundle = (bundled, source)
 except (KeyError, TypeError, ValueError, AttributeError) as error:
     refuse(f"malformed manifest: {error!r}")
 
@@ -277,77 +367,39 @@ if allow != "1":
         if key(version) < key(installed):
             refuse(f"{version} is older than the installed {installed}; use --allow-downgrade to do this on purpose")
 
-print(version, name, url, entry["sha256"], f"refs/tags/{tag}", platform, sep="\n")
-print(bundle["version"] if bundle else "-", bundle["sha256"] if bundle else "-", sep="\n")
+print(version, *asset(entry), platform, sep="\n")
+print(*((bundle[0], *asset(bundle[1])) if bundle else ["-"] * 5), sep="\n")
 PY
 
-  { read -r version; read -r name; read -r url; read -r sha256; read -r source_ref; read -r platform; read -r bundle_version; read -r bundle_sha256; } <"$tmp/resolved"
+  {
+    read -r version; read -r name; read -r url; read -r sha256; read -r source_ref; read -r platform
+    read -r sis_version; read -r sis_name; read -r sis_url; read -r sis_sha256; read -r sis_source_ref
+  } <"$tmp/resolved"
 
-  archive="$tmp/$name"
-  fetch "$archive" "$url" || die "could not download $url"
-  actual="$($hash_cmd "$archive" | awk '{ print $1 }')"
-  [ "$actual" = "$sha256" ] || die "sha256 mismatch for $name (manifest $sha256, download $actual)"
+  verified_download "$tmp/$name" "$url" "$sha256" "$source_ref"
+  unpack "$tmp/$name" "$tmp/unpacked" "$bin_files" "$private_files"
 
-  if [ "$skip_attestation" = 1 ]; then
-    echo "WARNING: attestation NOT verified (--insecure-skip-attestation-check)" >&2
-  else
-    gh attestation verify "$archive" --repo "$REPO" --signer-workflow "$SIGNER" \
-      --source-ref "$source_ref" >/dev/null ||
-      die "attestation verification failed for $name (missing, not from $source_ref, or gh is not logged in or too old)"
-  fi
-
-  # The whole archive must be harmless; only the declared executables are taken from it.
-  python3 -I - "$archive" "$tmp/unpacked" "$product" "$bin_files" "$private_files" <<'PY' || die "unusable archive"
-import os, shutil, sys, tarfile
-
-archive, out, product, bin_files, private_files = sys.argv[1:]
-
-
-def refuse(message):
-    sys.exit(f"Error: {message}")
-
-
-wanted_bin, wanted_private, found = bin_files.split(), private_files.split(), {}
-with tarfile.open(archive, "r:gz") as tar:
-    for member in tar.getmembers():
-        parts = [p for p in member.name.split("/") if p not in ("", ".")]
-        if member.name.startswith("/"):
-            refuse(f"absolute path in archive: {member.name!r}")
-        if ".." in parts:
-            refuse(f"parent traversal in archive: {member.name!r}")
-        if member.isdir():
-            continue
-        if not member.isfile() or not parts:
-            refuse(f"link or special file in archive: {member.name!r}")
-        base = parts[-1]
-        if len(parts) == 1 and base in wanted_bin:
-            slot = ("bin", base)
-        elif base in wanted_private:
-            slot = ("private", base)
-        else:
-            continue
-        if slot in found:
-            refuse(f"two files in the archive claim to be {base}")
-        found[slot] = member
-    for name in wanted_bin:
-        if ("bin", name) not in found:
-            refuse(f"archive has no {name} at its root")
-    for (kind, name), member in found.items():
-        target = os.path.join(out, kind, name)
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        with tar.extractfile(member) as source, open(target, "wb") as handle:
-            shutil.copyfileobj(source, handle)
-        os.chmod(target, 0o755)
-PY
-
-  if [ "$bundle_version" = "-" ]; then
+  if [ "$sis_version" = "-" ]; then
     [ ! -d "$tmp/unpacked/private" ] || die "the archive bundles sis but the manifest entry does not declare it"
   else
-    bundled="$tmp/unpacked/private/sis"
+    bundled="$tmp/unpacked/private/sis" bundled_worker="$tmp/unpacked/private/sis-cdr-worker"
     [ -f "$bundled" ] || die "the manifest entry declares a bundled sis but the archive has none"
-    actual="$($hash_cmd "$bundled" | awk '{ print $1 }')"
-    [ "$actual" = "$bundle_sha256" ] || die "sha256 mismatch for the bundled sis"
-    check_version "$bundled" sis "$bundle_version"
+    # The bundle must be the released sis: fetch that release, verify it as a direct install would,
+    # and compare the files.
+    mkdir "$tmp/original"
+    verified_download "$tmp/original/$sis_name" "$sis_url" "$sis_sha256" "$sis_source_ref"
+    unpack "$tmp/original/$sis_name" "$tmp/original/unpacked" sis sis-cdr-worker
+    cmp -s "$bundled" "$tmp/original/unpacked/bin/sis" ||
+      die "the bundled sis is not the sis $sis_version release binary"
+    worker="$tmp/original/unpacked/private/sis-cdr-worker"
+    if [ -f "$worker" ]; then
+      [ -f "$bundled_worker" ] || die "the bundle has no sis-cdr-worker but the sis $sis_version release ships one"
+      cmp -s "$bundled_worker" "$worker" ||
+        die "the bundled sis-cdr-worker is not the sis $sis_version release binary"
+    else
+      [ ! -f "$bundled_worker" ] || die "the bundle carries a sis-cdr-worker that sis $sis_version does not ship"
+    fi
+    check_version "$bundled" sis "$sis_version"
   fi
 
   # The new binary must say it is what the manifest says it is.
@@ -355,13 +407,15 @@ PY
 
   # All or nothing: stage next to each destination, rename into place, undo on any failure. From here
   # the shell ignores signals; the step below handles them until the files are in place.
-  trap '' INT TERM HUP
+  # Its exit status: 0 installed, 1 nothing changed or everything restored, anything else unknown.
+  trap '' INT TERM HUP QUIT
   status=0
-  python3 -I - "$tmp/unpacked" "$dir" "$state" "$version" "$private_files" <<'PY' || status=$?
-import os, shutil, signal, sys, tempfile
+  python3 -I - "$tmp/unpacked" "$dir" "$product" "$version" "$private_files" <<'PY' || status=$?
+import os, signal, stat, sys
 
-unpacked, directory, state, version, private_files = sys.argv[1:]
-SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+unpacked, directory, product, version, private_files = sys.argv[1:]
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+done = []  # (destination directory fd, name, previous copy or None)
 
 
 def ignore_signals():
@@ -374,99 +428,184 @@ def stop(signum, frame):
     sys.exit(f"interrupted by signal {signum}")
 
 
-for number in SIGNALS:
-    signal.signal(number, stop)
-
-private = os.path.join(state, "sis")
-# (destination, staged source or None to remove)
-plan = []
-for kind, target in (("bin", directory), ("private", private)):
-    source = os.path.join(unpacked, kind)
-    names = sorted(os.listdir(source)) if os.path.isdir(source) else []
-    plan += [(os.path.join(target, n), os.path.join(source, n)) for n in names]
-    if kind == "private":
-        # A bundled component the new release no longer carries must not stay behind.
-        stale = [n for n in private_files.split() if n not in names and os.path.lexists(os.path.join(target, n))]
-        plan += [(os.path.join(target, n), None) for n in stale]
-record = os.path.join(unpacked, "version")
-with open(record, "w", encoding="utf-8") as handle:
-    handle.write(version + "\n")
-os.chmod(record, 0o644)
-plan.append((os.path.join(state, "version"), record))
-
-for destination, _ in plan:
-    if os.path.isdir(destination):
-        sys.exit(f"Error: {destination} is a directory")
+def private_to_us(fd, path):
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid():
+        sys.exit(f"Error: {path} is owned by another user")
+    if info.st_mode & 0o022:
+        sys.exit(f"Error: {path} is writable by group or others")
 
 
-def make_parents(path):
-    os.makedirs(directory, exist_ok=True)
-    current = directory
-    for part in os.path.relpath(path, directory).split(os.sep):
-        if part == ".":
-            continue
-        current = os.path.join(current, part)
-        if not os.path.isdir(current):
-            os.mkdir(current)
-            os.chmod(current, 0o755)  # whatever the umask, so the state check accepts it next time
+def open_install_dir():
+    missing, path = [], os.path.abspath(directory)
+    while not os.path.isdir(path):
+        missing.append(path)
+        path = os.path.dirname(path)
+    for path in reversed(missing):
+        os.mkdir(path)
+        os.chmod(path, 0o755)  # whatever the umask
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    if os.fstat(fd).st_mode & 0o022:
+        sys.exit(f"Error: the install directory {directory} is writable by group or others")
+    return fd
 
 
-stages, staged, done, unrestored = {}, [], [], []
-try:
-    for index, (destination, source) in enumerate(plan):
-        parent = os.path.dirname(destination)
-        if parent not in stages:
-            make_parents(parent)
-            stages[parent] = tempfile.mkdtemp(prefix=".pg-stage-", dir=parent)
-        new = old = None
-        if source:
-            new = os.path.join(stages[parent], f"{index}.new")
-            shutil.copy2(source, new)
-        if os.path.lexists(destination):
-            old = os.path.join(stages[parent], f"{index}.old")
-            shutil.copy2(destination, old, follow_symlinks=False)
-        staged.append((destination, new, old))
-    for destination, new, old in staged:
-        done.append((destination, old))
-        if new:
-            os.replace(new, destination)
-        else:
-            os.unlink(destination)
-    ignore_signals()  # installed: nothing after this may report failure
-except BaseException as error:
-    ignore_signals()
-    for destination, old in reversed(done):
+def open_state_dir(parent, name, path):
+    """Create or reuse one state directory, and check what was actually opened."""
+    try:
+        os.mkdir(name, 0o755, dir_fd=parent)
+        created = True
+    except FileExistsError:
+        created = False
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    except OSError:
+        sys.exit(f"Error: {path} is a symlink or not a directory")
+    if created:
+        os.fchmod(fd, 0o755)
+    private_to_us(fd, path)
+    return fd
+
+
+def exists(fd, name):
+    try:
+        return os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def write(fd, name, data, mode):
+    handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd)
+    with os.fdopen(handle, "wb") as out:
+        out.write(data)
+        os.fchmod(out.fileno(), mode)
+
+
+def keep_previous(fd, name, stage, saved):
+    info = exists(fd, name)
+    if info is None:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        os.symlink(os.readlink(name, dir_fd=fd), saved, dir_fd=stage)
+    else:
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as source:
+            write(stage, saved, source.read(), stat.S_IMODE(info.st_mode))
+    return saved
+
+
+def main():
+    for number in SIGNALS:
+        signal.signal(number, stop)
+
+    # Open every directory first, each one checked as opened, and work only through those handles.
+    root = open_install_dir()
+    paths, fds = {root: directory}, {"": root}
+    parent, parts = root, []
+    wanted = [".payloadglass", product]
+    if os.path.isdir(os.path.join(unpacked, "private")) or os.path.lexists(
+            os.path.join(directory, ".payloadglass", product, "sis")):
+        wanted.append("sis")
+    for name in wanted:
+        parts.append(name)
+        path = os.path.join(directory, *parts)
+        parent = open_state_dir(parent, name, path)
+        fds[name], paths[parent] = parent, path
+
+    # (destination directory fd, name, staged bytes and mode, or None to remove)
+    plan = []
+
+    def contents(path, mode=0o755):
+        with open(path, "rb") as handle:
+            return handle.read(), mode
+
+    for kind, key in (("bin", ""), ("private", "sis")):
+        source = os.path.join(unpacked, kind)
+        names = sorted(os.listdir(source)) if os.path.isdir(source) else []
+        plan += [(fds[key], n, contents(os.path.join(source, n))) for n in names]
+        if kind == "private" and key in fds:
+            # A bundled component the new release no longer carries must not stay behind.
+            plan += [(fds[key], n, None) for n in private_files.split() if n not in names and exists(fds[key], n)]
+    plan.append((fds[product], "version", ((version + "\n").encode(), 0o644)))
+
+    for fd, name, _ in plan:
+        info = exists(fd, name)
+        if info and stat.S_ISDIR(info.st_mode):
+            sys.exit(f"Error: {os.path.join(paths[fd], name)} is a directory")
+
+    stages, staged, unrestored = {}, [], []  # stages: destination fd -> (stage name, stage fd)
+    try:
+        for index, (fd, name, data) in enumerate(plan):
+            if fd not in stages:
+                stage_name = ".pg-stage-" + os.urandom(8).hex()
+                os.mkdir(stage_name, 0o700, dir_fd=fd)
+                stages[fd] = (stage_name, os.open(stage_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd))
+            stage = stages[fd][1]
+            new = None
+            if data:
+                new = f"{index}.new"
+                write(stage, new, *data)
+            staged.append((fd, name, new, keep_previous(fd, name, stage, f"{index}.old")))
+        for fd, name, new, old in staged:
+            done.append((fd, name, old))
+            if new:
+                os.replace(new, name, src_dir_fd=stages[fd][1], dst_dir_fd=fd)
+            else:
+                os.unlink(name, dir_fd=fd)
+        ignore_signals()  # installed: nothing after this may report failure
+    except BaseException as error:
+        ignore_signals()
+        for fd, name, old in reversed(done):
+            try:
+                if old:
+                    os.replace(old, name, src_dir_fd=stages[fd][1], dst_dir_fd=fd)
+                elif exists(fd, name):
+                    os.unlink(name, dir_fd=fd)
+            except BaseException as failure:
+                unrestored.append(f"Error: could not restore {os.path.join(paths[fd], name)}: {failure}")
+        if unrestored:
+            print(f"Error: {error}", *unrestored, sep="\n", file=sys.stderr)
+            os._exit(3)
+        clean(stages)
+        print(f"Error: {error}", file=sys.stderr)
+        sys.exit(1)
+    clean(stages)
+
+
+def clean(stages):
+    """Best effort: a failure to tidy up must not change what is reported."""
+    for fd, (stage_name, stage) in stages.items():
         try:
-            if old:
-                os.replace(old, destination)
-            elif os.path.lexists(destination):
-                os.unlink(destination)
-        except BaseException as failure:
-            unrestored.append(destination)
-            print(f"Error: could not restore {destination}: {failure}", file=sys.stderr)
+            for name in os.listdir(stage):
+                os.unlink(name, dir_fd=stage)
+            os.rmdir(stage_name, dir_fd=fd)
+        except OSError:
+            pass
+
+
+try:
+    main()
+except SystemExit:
+    raise
+except BaseException as error:
     print(f"Error: {error}", file=sys.stderr)
-    if unrestored:
-        for stage in stages.values():
-            print(f"Previous files are kept in {stage}", file=sys.stderr)
-        sys.exit(3)
-    sys.exit(1)
-finally:
-    if not unrestored:
-        for stage in stages.values():
-            shutil.rmtree(stage, ignore_errors=True)
+    os._exit(4 if done else 1)
 PY
   case "$status" in
     0) ;;
-    3)
-      echo "Error: installation failed and could NOT be fully undone. $dir holds a mix of old and new files; restore them from the directories named above." >&2
+    1) die "installation failed; the previous files were restored" ;;
+    *)
+      echo "Error: installation failed and was NOT undone (status $status). $dir may hold a mix of old and new files." >&2
+      for kept in "$dir"/.pg-stage-* "$state"/.pg-stage-* "$state"/sis/.pg-stage-*; do
+        [ ! -d "$kept" ] || echo "Previous files are kept in $kept" >&2
+      done
       exit 1
       ;;
-    *) die "installation failed; the previous files were restored" ;;
   esac
 
   echo "Installed $product $version ($channel, $platform) to $dir"
   if [ "$product" = estate ] && [ -f "$state/sis/sis" ]; then
-    bundled="$(cd "$state/sis" && pwd)/sis"
+    bundled="$(python3 -I -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$state/sis/sis")" ||
+      bundled="$state/sis/sis"
     echo "Bundled sis is at $bundled; point Estate at it with ESTATE_SIS_BIN=$bundled"
   fi
 }

@@ -56,14 +56,32 @@ version, platform, digest and attestation all match. Only these files are instal
 
 Licences, notices and everything else stay in the archive. To use a bundled sis, set
 `ESTATE_SIS_BIN` to the path the installer prints. The files are replaced together, and restored if
-any step fails (a power cut or `kill -9` part way through is not covered). If restoring also fails,
-the installer says so and names the directory holding the previous files.
+any step fails. If the installer is killed or restoring also fails (or power is lost), the directory
+may hold a mix; the installer, when it can, says so and names the `.pg-stage-*` directories holding
+the previous files.
 
-The installer writes only inside the install directory; its record is in `<dir>/.payloadglass/`,
-which it refuses to use if it is a symlink, belongs to another user or is group or world writable.
+The installer writes only inside the install directory, which must not be group or world writable.
+Its record is in `<dir>/.payloadglass/`, which it refuses to use if it is a symlink, belongs to
+another user or is group or world writable.
 If your temporary directory is mounted `noexec`, set `TMPDIR` to one that is not.
 
 ### Bundled sis
+
+An Estate entry that ships sis declares which release it is:
+
+```json
+"bundles": [{ "product": "sis", "version": "0.74.0" }]
+```
+
+The installer takes the asset the sis manifests list for that version and the same platform (the
+universal macOS build serves both Mac architectures), checks its digest and attestation exactly as
+for a direct sis install, and requires the bundled `sis` and `sis-cdr-worker` to be byte-identical
+to the files in it. It refuses if no sis manifest lists that version for the platform, if it is
+withdrawn in any channel, if the bundled `sis` does not print `sis <version>`, or if an archive
+carries a sis its entry does not declare. Validation fails while an active Estate entry bundles a
+withdrawn sis, so a sis withdrawal also withdraws (or waits on withdrawing) those Estate entries.
+
+## Bundled sis
 
 An Estate entry that ships sis declares it:
 

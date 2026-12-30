@@ -8,6 +8,7 @@ import os
 import pathlib
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -114,8 +115,9 @@ class Case(unittest.TestCase):
 
         (self.fixtures / quote(url, safe="")).write_bytes(data)
 
-    def publish(self, product, version, channel="stable", current=True, attest=True, members=None):
-        name = f"{product}-v{version}-{PLATFORM}.tar.gz"
+    def publish(self, product, version, channel="stable", current=True, attest=True, members=None,
+                platform=PLATFORM):
+        name = f"{product}-v{version}-{platform}.tar.gz"
         if members is None:
             members = [(binary, script(binary, version)) for binary in BINARIES[product]]
         data = tarball(members)
@@ -131,7 +133,7 @@ class Case(unittest.TestCase):
             "product": product,
             "channel": channel,
             "version": version,
-            "platform": PLATFORM,
+            "platform": platform,
             "asset_name": name,
             "url": url,
             "sha256": digest,
@@ -152,14 +154,14 @@ class Case(unittest.TestCase):
         manifest = self.manifests[(product, channel)]
         self.serve(f"{RAW}/{product}/{channel}.json", json.dumps(manifest).encode())
 
-    def run_script(self, script, *args, path=None, **env):
+    def run_script(self, script, *args, path=None, cwd=None, **env):
         environment = {
             "PATH": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "HOME": str(self.tmp),
             "FIXTURES": str(self.fixtures),
             **env,
         }
-        return subprocess.run(["sh", str(script), *args], env=environment, capture_output=True, text=True)
+        return subprocess.run(["sh", str(script), *args], env=environment, capture_output=True, text=True, cwd=cwd)
 
     def install(self, *args, dest=None, **kwargs):
         return self.run_script(INSTALL, *args, "--dir", str(dest or self.dest), **kwargs)
@@ -348,26 +350,35 @@ class OldInstallerAgainstNewHome(Case):
         self.assertInstalls(self.old())
 
 
+SIS_FILES = ("sis", "sis-cdr-worker")
+
+
 class Estate(Case):
-    def bundle(self, version="0.1.0", bundled="0.74.0", declare=True, ship=True, digest=None, says=None):
-        sis = script("sis", says or bundled)
+    """Estate releases that bundle sis. `files` overrides what the Estate archive carries."""
+
+    def bundle(self, version="0.1.0", bundled="0.74.0", declare=True, files=None, platform=PLATFORM):
+        if files is None:
+            files = {name: script(name, bundled) for name in SIS_FILES}
         members = [("estate", script("estate", version)), (".payloadglass-sis.version", b"0.0.1\n"),
-                   ("LICENSE", b"licence\n")]
-        if ship:
-            members.append(("sis", sis))
-        entry = self.publish("estate", version, members=members)
+                   ("LICENSE", b"licence\n"), *files.items()]
+        entry = self.publish("estate", version, members=members, platform=platform)
         if declare:
-            entry["bundles"] = [
-                {"product": "sis", "version": bundled, "sha256": digest or hashlib.sha256(sis).hexdigest()}]
+            entry["bundles"] = [{"product": "sis", "version": bundled}]
             self.save("estate")
         return entry
 
-    def released_sis(self, version="0.74.0"):
-        return self.publish("sis", version, channel="preview")
+    def released_sis(self, version="0.74.0", **kwargs):
+        return self.publish("sis", version, channel="preview", **kwargs)
 
     def refused(self, message):
         self.assertRefused(self.install("estate", "stable"), message)
         self.assertFalse((self.dest / "estate").exists())
+
+    def products(self):
+        return {p: {c: self.manifests[(p, c)] for c in validator.CHANNELS} for p in validator.PRODUCTS}
+
+    def bundle_problems(self):
+        return " ".join(validator.bundle_errors(self.products()))
 
 
 class Allowlist(Estate):
@@ -412,27 +423,111 @@ class Bundles(Estate):
         self.released_sis()
         self.bundle()
         self.assertInstalls(self.install("estate", "stable"))
+        for name in SIS_FILES:
+            self.assertEqual((self.state("estate") / "sis" / name).read_bytes(), script(name, "0.74.0"))
 
-    def test_wrong_digest(self):
+    def test_a_forged_sis_that_prints_the_right_version(self):
         self.released_sis()
-        self.bundle(digest="0" * 64)
-        self.refused("sha256 mismatch for the bundled sis")
+        forged = b"#!/bin/sh\n: forged\necho 'sis 0.74.0'\n"
+        self.bundle(files={"sis": forged, "sis-cdr-worker": script("sis-cdr-worker", "0.74.0")})
+        self.refused("the bundled sis is not the sis 0.74.0 release binary")
+
+    def test_another_worker(self):
+        self.released_sis()
+        self.bundle(files={"sis": script("sis", "0.74.0"), "sis-cdr-worker": b"#!/bin/sh\n: forged\n"})
+        self.refused("the bundled sis-cdr-worker is not the sis 0.74.0 release binary")
+
+    def test_missing_worker(self):
+        self.released_sis()
+        self.bundle(files={"sis": script("sis", "0.74.0")})
+        self.refused("the bundle has no sis-cdr-worker")
+
+    def test_a_worker_the_sis_release_does_not_ship(self):
+        self.released_sis(members=[("sis", script("sis", "0.74.0"))])
+        self.bundle()
+        self.refused("carries a sis-cdr-worker that sis 0.74.0 does not ship")
+
+    def test_the_sis_asset_must_match_its_manifest_digest(self):
+        sis = self.released_sis()
+        self.serve(sis["url"], b"tampered")
+        self.bundle()
+        self.refused(f"sha256 mismatch for {sis['asset_name']}")
+
+    def test_the_sis_asset_must_be_attested(self):
+        sis = self.released_sis(attest=False)
+        self.bundle()
+        self.refused(f"attestation verification failed for {sis['asset_name']}")
+
+    def test_the_sis_attestation_must_be_for_the_sis_tag(self):
+        sis = self.released_sis(attest=False)
+        with open(self.fixtures / "attested", "a") as handle:
+            handle.write(f"{sis['sha256']} refs/tags/estate-v0.1.0\n")
+        self.bundle()
+        self.refused("not from refs/tags/sis-v0.74.0")
+
+    def test_the_sis_entry_is_bound_like_a_direct_install(self):
+        sis = self.released_sis()
+        sis["url"] = f"{DOWNLOAD}/estate-v0.1.0/{sis['asset_name']}"
+        self.save("sis", "preview")
+        self.bundle()
+        self.refused("entry url is not the release asset")
+
+    def test_sis_channels_that_bind_other_bytes(self):
+        sis = self.released_sis()
+        self.manifests[("sis", "stable")]["entries"] = [dict(sis, channel="stable", sha256="0" * 64)]
+        self.save("sis")
+        self.bundle()
+        self.refused("channels disagree about the bytes of sis 0.74.0")
 
     def test_wrong_version_output(self):
-        self.released_sis()
-        self.bundle(says="0.73.0")
+        wrong = [(name, script(name, "0.73.0")) for name in SIS_FILES]
+        self.released_sis(members=wrong)
+        self.bundle(files=dict(wrong))
         self.refused('sis --version in the archive does not print "sis 0.74.0"')
 
     def test_sis_version_that_was_never_released(self):
         self.bundle()
-        self.refused("is not in any sis manifest")
+        self.refused("no sis manifest lists sis 0.74.0")
+        self.assertIn("no sis manifest lists sis 0.74.0 for this platform", self.bundle_problems())
 
-    def test_sis_version_withdrawn_in_any_channel(self):
+    def test_sis_listed_only_for_another_platform(self):
+        other = "x86_64-unknown-linux-gnu" if PLATFORM != "x86_64-unknown-linux-gnu" else "aarch64-unknown-linux-gnu"
+        self.released_sis(platform=other)
+        self.bundle()
+        self.refused(f"no sis manifest lists sis 0.74.0 for {PLATFORM}")
+        self.assertIn("no sis manifest lists sis 0.74.0 for this platform", self.bundle_problems())
+
+    def test_the_universal_sis_serves_a_per_architecture_mac_estate(self):
+        uname = self.bin / "uname"
+        uname.write_text('#!/bin/sh\n[ "$1" = -s ] && echo Darwin || echo arm64\n')
+        uname.chmod(0o755)
+        self.released_sis(platform="universal-apple-darwin")
+        self.bundle(platform="aarch64-apple-darwin")
+        self.assertInstalls(self.install("estate", "stable"))
+        self.assertEqual(self.bundle_problems(), "")
+
+    def test_sis_withdrawn_after_the_estate_entry(self):
         self.publish("sis", "0.74.0")
-        self.released_sis().update(status="withdrawn", withdrawn_reason="x")
+        later = self.released_sis()
+        self.bundle()
+        self.assertEqual(self.bundle_problems(), "")
+        later.update(status="withdrawn", withdrawn_reason="x")
+        self.save("sis", "preview")
+        self.refused("the bundled sis 0.74.0 is withdrawn in sis preview")
+        self.assertIn("active, but bundles sis 0.74.0 which is withdrawn", self.bundle_problems())
+        estate = self.manifests[("estate", "stable")]["entries"][0]
+        estate.update(status="withdrawn", withdrawn_reason="bundles a withdrawn sis")
+        self.assertEqual(self.bundle_problems(), "", "a withdrawn Estate entry may keep its record")
+
+    def test_sis_bytes_withdrawn_under_another_name(self):
+        sis = self.released_sis()
+        alias = dict(sis, version="0.73.0", status="withdrawn", withdrawn_reason="x",
+                     platform="x86_64-apple-darwin")
+        self.manifests[("sis", "preview")]["entries"].append(alias)
         self.save("sis", "preview")
         self.bundle()
-        self.refused("the bundled sis 0.74.0 is withdrawn in sis preview")
+        self.refused("these sis bytes were withdrawn in preview")
+        self.assertIn("which is withdrawn", self.bundle_problems())
 
     def test_undeclared_bundle(self):
         self.released_sis()
@@ -441,7 +536,7 @@ class Bundles(Estate):
 
     def test_declared_bundle_that_is_missing(self):
         self.released_sis()
-        self.bundle(ship=False)
+        self.bundle(files={})
         self.refused("declares a bundled sis but the archive has none")
 
     def test_a_sis_manifest_that_cannot_be_fetched(self):
@@ -464,14 +559,10 @@ class Bundles(Estate):
                 path.unlink()
         self.assertInstalls(self.install("estate", "stable"))
 
-    def test_the_validator(self):
+    def test_the_schema(self):
         self.released_sis()
         entry = self.bundle()
-        products = lambda: {p: {c: self.manifests[(p, c)] for c in validator.CHANNELS} for p in validator.PRODUCTS}
         self.assertEqual(validator.check(self.manifests[("estate", "stable")], "estate", "stable", SCHEMA), [])
-        self.assertEqual(validator.bundle_errors(products()), [])
-        entry["bundles"][0]["version"] = "0.99.0"
-        self.assertIn("which no sis manifest lists", " ".join(validator.bundle_errors(products())))
         sis = self.manifests[("sis", "preview")]["entries"][0]
         sis["bundles"] = entry["bundles"]
         self.assertTrue(validator.check(self.manifests[("sis", "preview")], "sis", "preview", SCHEMA))
@@ -491,7 +582,7 @@ class Bundles(Estate):
         (copy / "manifests/estate/stable.json").write_text(json.dumps(old))
         result = subprocess.run(
             [sys.executable, str(copy / "tests/validate_manifests.py")], capture_output=True, text=True)
-        self.assertIn("which no sis manifest lists", result.stderr)
+        self.assertIn("no sis manifest lists sis 0.74.0", result.stderr)
 
     def test_channels_that_disagree_about_the_bundle(self):
         self.released_sis()
@@ -618,7 +709,7 @@ class DigestWithdrawal(Case):
 
     def test_the_installer(self):
         self.alias()
-        self.assertRefused(self.install("sis", "stable"), "these bytes were withdrawn in preview")
+        self.assertRefused(self.install("sis", "stable"), "these sis bytes were withdrawn in preview")
         self.assertFalse(self.dest.exists())
 
     def test_the_validator(self):
@@ -640,20 +731,20 @@ class Transaction(Case):
         self.assertEqual((self.state("sis") / "version").read_text(), "0.74.0\n")
         self.assertEqual(list(self.tmp.rglob(".pg-stage-*")), [])
 
-    def failing_replace(self, ending, then=""):
-        """os.replace fails once on the way into place, for the destination with this ending."""
+    def failing_replace(self, name, then=""):
+        """os.replace fails once on the way into place, for the file of this name."""
         self.inject(
             "real, failed = os.replace, []\n"
-            "def replace(src, dst):\n"
-            f"    if str(dst).endswith({ending!r}) and str(src).endswith('.new') and not failed:\n"
+            "def replace(src, dst, **kw):\n"
+            f"    if dst == {name!r} and src.endswith('.new') and not failed:\n"
             "        failed.append(1); raise OSError('injected')\n"
             f"    {then or 'pass'}\n"
-            "    real(src, dst)\n"
+            "    real(src, dst, **kw)\n"
             "os.replace = replace\n")
 
     def test_a_failure_part_way_restores_every_file(self):
         self.upgrade()
-        for ending in ("/sis-cdr-worker", "/version"):
+        for ending in ("sis-cdr-worker", "version"):
             with self.subTest(failing=ending):
                 self.failing_replace(ending)
                 result = self.install("sis", "stable")
@@ -663,7 +754,7 @@ class Transaction(Case):
 
     def test_a_failed_first_install_leaves_no_new_file(self):
         self.publish("sis", "0.74.0")
-        self.failing_replace("/sis-cdr-worker")
+        self.failing_replace("sis-cdr-worker")
         self.assertRefused(self.install("sis", "stable"), "injected")
         self.assertFalse((self.dest / "sis").exists())
         self.assertFalse((self.dest / "sis-cdr-worker").exists())
@@ -671,13 +762,14 @@ class Transaction(Case):
 
     def test_a_restore_that_fails_keeps_the_previous_files_and_says_so(self):
         self.upgrade()
-        self.failing_replace("/version", then=
-            "if str(src).endswith('.old') and str(dst).endswith('/sis-cdr-worker'): raise OSError('stuck')")
+        self.failing_replace("version", then=
+            "if src.endswith('.old') and dst == 'sis-cdr-worker': raise OSError('stuck')")
         result = self.install("sis", "stable")
-        self.assertRefused(result, "could NOT be fully undone")
+        self.assertRefused(result, "was NOT undone (status 3)")
         self.assertNotIn("Nothing was installed", result.stderr)
         self.assertNotIn("previous files were restored", result.stderr)
         stage = next(self.dest.glob(".pg-stage-*"))
+        self.assertIn(f"could not restore {self.dest / 'sis-cdr-worker'}", result.stderr)
         self.assertIn(f"Previous files are kept in {stage}", result.stderr)
         self.assertIn(b"sis-cdr-worker 0.74.0", b"".join(p.read_bytes() for p in stage.glob("*.old")))
         self.assertEqual(self.installed("sis"), "sis 0.74.0", "the other restores still happen")
@@ -686,8 +778,8 @@ class Transaction(Case):
         self.upgrade()
         self.inject(
             "real = os.replace\n"
-            "def replace(src, dst):\n"
-            "    real(src, dst)\n"
+            "def replace(src, dst, **kw):\n"
+            "    real(src, dst, **kw)\n"
             "    os.kill(os.getpid(), signal.SIGTERM)\n"  # after every rename, including restores
             "os.replace = replace\n")
         self.assertRefused(self.install("sis", "stable"), "interrupted by signal 15")
@@ -698,9 +790,9 @@ class Transaction(Case):
         self.upgrade()
         self.inject(
             "real, exit_ = os.replace, sys.exit\n"
-            "def replace(src, dst):\n"
-            "    real(src, dst)\n"
-            "    if str(src).endswith('.new'): os.kill(os.getpid(), signal.SIGTERM)\n"
+            "def replace(src, dst, **kw):\n"
+            "    real(src, dst, **kw)\n"
+            "    if src.endswith('.new'): os.kill(os.getpid(), signal.SIGTERM)\n"
             "def leave(code=0):\n"
             "    if str(code).startswith('interrupted'):\n"
             "        state = [signal.getsignal(n) == signal.SIG_IGN for n in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)]\n"
@@ -713,13 +805,13 @@ class Transaction(Case):
     def test_a_signal_during_cleanup_after_success_is_not_a_failure(self):
         self.upgrade()
         self.inject(
-            "real = shutil.rmtree\n"
-            "def rmtree(path, **kwargs):\n"
-            "    if '.pg-stage-' in str(path):\n"
-            "        for pid in (os.getpid(), os.getppid()):\n"
-            "            os.kill(pid, signal.SIGTERM); os.kill(pid, signal.SIGINT)\n"
-            "    real(path, **kwargs)\n"
-            "shutil.rmtree = rmtree\n")
+            "real = os.rmdir\n"
+            "def rmdir(path, **kw):\n"
+            "    for pid in (os.getpid(), os.getppid()):\n"
+            "        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGQUIT):\n"
+            "            os.kill(pid, number)\n"
+            "    real(path, **kw)\n"
+            "os.rmdir = rmdir\n")
         result = self.install("sis", "stable")
         self.assertInstalls(result)
         self.assertIn("Installed sis 0.75.0", result.stdout)
@@ -731,7 +823,7 @@ class Transaction(Case):
         (self.dest / "sis").rename(target)
         (self.dest / "sis").symlink_to(target)
         before = target.read_bytes()
-        self.failing_replace("/sis-cdr-worker")
+        self.failing_replace("sis-cdr-worker")
         self.assertRefused(self.install("sis", "stable"), "injected")
         self.assertTrue((self.dest / "sis").is_symlink())
         self.assertEqual(os.readlink(self.dest / "sis"), str(target))
@@ -744,6 +836,167 @@ class Transaction(Case):
         self.assertRefused(self.install("sis", "stable"), "is a directory")
         self.assertEqual(self.installed("sis"), "sis 0.74.0")
         self.assertEqual(list((self.dest / "sis-cdr-worker").iterdir()), [])
+
+
+class Interrupted(Case):
+    def upgrade(self):
+        self.publish("sis", "0.74.0")
+        self.assertInstalls(self.install("sis", "stable"))
+        self.publish("sis", "0.75.0")
+
+    def after_first_rename(self, number):
+        self.inject(
+            "real = os.replace\n"
+            "def replace(src, dst, **kw):\n"
+            "    real(src, dst, **kw)\n"
+            f"    if src.endswith('.new'): os.kill(os.getpid(), {number})\n"
+            "os.replace = replace\n")
+        return self.install("sis", "stable")
+
+    def test_sigquit_rolls_back(self):
+        self.upgrade()
+        result = self.after_first_rename(int(signal.SIGQUIT))
+        self.assertRefused(result, f"interrupted by signal {int(signal.SIGQUIT)}")
+        self.assertIn("previous files were restored", result.stderr)
+        self.assertEqual(self.installed("sis"), "sis 0.74.0")
+
+    def test_sigquit_to_the_shell_during_the_install_step_is_ignored(self):
+        self.upgrade()
+        self.inject(
+            "real = os.replace\n"
+            "def replace(src, dst, **kw):\n"
+            "    real(src, dst, **kw)\n"
+            "    os.kill(os.getppid(), signal.SIGQUIT)\n"
+            "os.replace = replace\n")
+        self.assertInstalls(self.install("sis", "stable"))
+
+    def test_a_killed_install_step_is_not_reported_as_restored(self):
+        self.upgrade()
+        result = self.after_first_rename(int(signal.SIGKILL))
+        self.assertRefused(result, "was NOT undone (status 137)")
+        self.assertNotIn("previous files were restored", result.stderr)
+        self.assertNotIn("Nothing was installed", result.stderr)
+        stage = next(self.dest.glob(".pg-stage-*"))
+        self.assertIn(f"Previous files are kept in {stage}", result.stderr)
+        self.assertTrue(list(stage.glob("*.old")))
+
+
+class Directories(Case):
+    def during_attestation(self, action):
+        """Run `action` (a python statement) while the installer is inside `gh attestation verify`."""
+        gh = self.bin / "gh"
+        gh.write_text(gh.read_text().replace("args = sys.argv[1:]\n", f"args = sys.argv[1:]\n{action}\n"))
+
+    def outside(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        return outside
+
+    def refused_untouched(self, result, message, outside):
+        self.assertRefused(result, message)
+        self.assertFalse((self.dest / "sis").exists())
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_a_state_symlink_planted_during_the_attestation_check(self):
+        self.publish("sis", "0.74.0")
+        self.dest.mkdir()
+        outside = self.outside()
+        self.during_attestation(f"os.symlink({str(outside)!r}, {str(self.dest / '.payloadglass')!r})")
+        self.refused_untouched(self.install("sis", "stable"), "is a symlink or not a directory", outside)
+
+    def test_a_product_state_symlink_planted_during_the_attestation_check(self):
+        self.publish("sis", "0.74.0")
+        (self.dest / ".payloadglass").mkdir(parents=True)
+        outside = self.outside()
+        self.during_attestation(f"os.symlink({str(outside)!r}, {str(self.state('sis'))!r})")
+        self.refused_untouched(self.install("sis", "stable"), "is a symlink or not a directory", outside)
+
+    def test_a_world_writable_state_directory_planted_in_a_sticky_directory(self):
+        self.publish("sis", "0.74.0")
+        self.dest.mkdir()
+        self.dest.chmod(0o1755)
+        state = str(self.dest / ".payloadglass")
+        self.during_attestation(f"os.mkdir({state!r}); os.chmod({state!r}, 0o777)")
+        self.refused_untouched(self.install("sis", "stable"), "is writable by group or others", self.outside())
+
+    def test_a_state_directory_of_another_user_planted_during_the_check(self):
+        self.publish("sis", "0.74.0")
+        self.dest.mkdir()
+        state = str(self.dest / ".payloadglass")
+        self.during_attestation(f"os.mkdir({state!r}, 0o755)")
+        self.inject("real = os.fstat\n"
+                    "class Foreign:\n"
+                    "    def __init__(self, info): self.info = info\n"
+                    "    st_uid = 4242\n"
+                    "    def __getattr__(self, name): return getattr(self.info, name)\n"
+                    "os.fstat = lambda fd: Foreign(real(fd))\n")
+        self.refused_untouched(self.install("sis", "stable"), "is owned by another user", self.outside())
+
+    def test_an_install_directory_others_can_write(self):
+        self.publish("sis", "0.74.0")
+        self.dest.mkdir()
+        for mode in (0o777, 0o1777, 0o775, 0o757):
+            with self.subTest(mode=oct(mode)):
+                self.dest.chmod(mode)
+                result = self.install("sis", "stable")
+                self.assertRefused(result, "is writable by group or others (chmod go-w it)")
+                self.assertEqual(list(self.dest.iterdir()), [])
+
+    def test_an_install_directory_opened_up_during_the_attestation_check(self):
+        self.publish("sis", "0.74.0")
+        self.dest.mkdir()
+        self.during_attestation(f"os.chmod({str(self.dest)!r}, 0o777)")
+        result = self.install("sis", "stable")
+        self.assertRefused(result, "is writable by group or others")
+        self.assertEqual(list(self.dest.iterdir()), [])
+
+    def test_directories_the_installer_creates_under_a_loose_umask(self):
+        self.publish("sis", "0.74.0")
+        previous = os.umask(0o002)
+        self.addCleanup(os.umask, previous)
+        nested = self.tmp / "new" / "bin"
+        self.assertInstalls(self.install("sis", "stable", dest=nested))
+        self.assertInstalls(self.install("sis", "stable", dest=nested))
+
+    def test_state_directories_are_readable_whatever_the_umask(self):
+        self.publish("sis", "0.74.0")
+        previous = os.umask(0o077)
+        self.addCleanup(os.umask, previous)
+        self.assertInstalls(self.install("sis", "stable"))
+        for path in (self.dest / ".payloadglass", self.state("sis")):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755, path)
+
+    def test_hostile_state_is_refused_before_anything_is_downloaded(self):
+        self.publish("sis", "0.74.0")
+        self.state("sis").mkdir(parents=True)
+        called = self.tmp / "gh-called"
+        self.during_attestation(f"open({str(called)!r}, 'w').close()")
+        for label, setup, message in (
+                ("mode", lambda: self.state("sis").chmod(0o777), "is writable by group or others"),
+                ("owner", lambda: (self.state("sis").chmod(0o755), self.inject("os.geteuid = lambda: 4242\n")),
+                 "is owned by another user")):
+            with self.subTest(label):
+                setup()
+                self.assertRefused(self.install("sis", "stable"), message)
+                self.assertFalse(called.exists())
+
+    def test_relative_install_directories(self):
+        self.publish("sis", "0.74.0", channel="preview")
+        files = [(name, script(name, "0.74.0")) for name in BINARIES["sis"]]
+        entry = self.publish("estate", "0.1.0", members=[("estate", script("estate", "0.1.0")), *files])
+        entry["bundles"] = [{"product": "sis", "version": "0.74.0"}]
+        self.save("estate")
+        work, decoy = self.tmp / "work", self.tmp / "decoy"
+        work.mkdir()
+        (decoy / "rel" / ".payloadglass/estate/sis").mkdir(parents=True)
+        for directory, env in (("-rel", {}), ("rel", {"CDPATH": str(decoy)})):
+            with self.subTest(directory=directory):
+                for _ in range(2):  # the second run reads the record back
+                    result = self.run_script(INSTALL, "estate", "stable", "--dir", directory, cwd=work, **env)
+                    self.assertInstalls(result)
+                expected = work / directory / ".payloadglass/estate/sis/sis"
+                self.assertIn(f"ESTATE_SIS_BIN={expected}\n", result.stdout)
+                self.assertTrue(expected.is_file())
 
 
 class State(Case):
