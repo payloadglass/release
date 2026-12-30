@@ -71,7 +71,7 @@ meet this cannot be installed.
 
 Every platform a manifest may list has one supported install path:
 
-| `platform` | archive | install path |
+| Platform | archive | install path |
 |---|---|---|
 | `x86_64-unknown-linux-gnu` | `.tar.gz` | `install.sh` |
 | `aarch64-unknown-linux-gnu` | `.tar.gz` | `install.sh` |
