@@ -1,0 +1,6 @@
+# Manifests are unsigned, so these paths decide what gets installed.
+/manifests/ @michiel
+/install/ @michiel
+/.github/ @michiel
+/schema/ @michiel
+/tests/ @michiel

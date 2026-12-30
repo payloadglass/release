@@ -36,7 +36,7 @@ Needs `curl`, `python3`, `sha256sum` or `shasum`, and a recent [GitHub CLI](http
 logged in with `gh auth login`.
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/payloadglass/release/main/install/install.sh
+curl --proto '=https' --tlsv1.2 -fsSLO https://raw.githubusercontent.com/payloadglass/release/main/install/install.sh
 sh install.sh sis stable            # the current stable sis
 sh install.sh sis preview 0.75.0    # a named version from a channel
 sh install.sh --help
@@ -45,13 +45,33 @@ sh install.sh --help
 No channel lists a version yet, so the installer currently refuses with "no current version".
 
 It installs to `~/.local/bin` (`--dir` to change) and installs nothing unless the product, channel,
-version, platform, digest and attestation all match. A version older than the installed one needs
+version, platform, digest and attestation all match. Only these files are installed:
+
+| product | into the install directory | into `<dir>/../lib/payloadglass/<product>/` (not on PATH) |
+|---|---|---|
+| sis | `sis`, `sis-cdr-worker` | |
+| estate | `estate` | a bundled `sis` and `sis-cdr-worker`, if the archive has them |
+
+Licences, notices and everything else stay in the archive. To use a bundled sis, set
+`ESTATE_SIS_BIN` to the path the installer prints. The files are replaced together, and restored if
+any step fails (a power cut or `kill -9` part way through is not covered). A version older than the installed one needs
 `--allow-downgrade`. `--insecure-skip-attestation-check` exists for machines without `gh`; with
 unsigned manifests it removes the only independent check.
 
-## Verify by hand (including Windows)
+## The `--version` contract
 
-Take the entry for your platform from the manifest, check `status` is `active`, download `url`, then:
+`<product> --version` must exit 0 and print `<product> X.Y.Z` (or `X.Y.Z-pre`) as its first line,
+with nothing else on that line. The installer checks the new binary against the manifest's version
+before installing it, and checks the installed one to refuse a downgrade. A release that does not
+meet this cannot be installed.
+
+## Verify by hand
+
+Manifests list Linux and macOS only, the platforms the installer can select. For sis on Windows use
+[`payloadglass/sis-release`](https://github.com/payloadglass/sis-release).
+
+Take the entry for your platform from the manifest, check `status` is `active` in every channel of
+the product that lists that version and platform, download `url`, then:
 
 ```sh
 sha256sum <asset_name>     # must equal the entry's sha256
@@ -63,14 +83,16 @@ gh attestation verify <asset_name> --repo payloadglass/release \
 ## Publishing (maintainers)
 
 1. The product's release workflow creates a **draft** release tagged `<product>-vX.Y.Z`. Each release
-   carries one product. The checksum file is `SHA256SUMS.<product>`, never `SHA256SUMS`.
+   carries one product. The checksum file is `SHA256SUMS.<product>`; `attest.yml` refuses any other
+   name that looks like a checksum file.
 2. Verify the draft's files, then publish it in the GitHub UI. `attest.yml` attests the assets.
    Check that run succeeded.
 3. Promote with a pull request that adds entries to `manifests/<product>/<channel>.json` and, to make
    it the default, sets `current`. Publishing alone promotes nothing.
 
 **Withdraw** by setting `status` to `withdrawn` with a `withdrawn_reason`, in every channel that
-lists the version, and moving `current` off it. Never delete or rewrite an entry. **Roll back** by
+lists the version, and moving `current` off it (validation fails otherwise, and the installer refuses
+a version withdrawn in any channel). A version and platform has the same bytes in every channel. Never delete or rewrite an entry. **Roll back** by
 setting `current` to an older active version; installed machines move only with `--allow-downgrade`.
 
 ## Tests

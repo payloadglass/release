@@ -35,6 +35,9 @@ else:
 FAKE_CURL = """#!/usr/bin/env python3
 import os, shutil, sys, urllib.parse
 args, out, url = sys.argv[1:], None, None
+if args[:3] != ["--proto", "=https", "--tlsv1.2"] and "sis-install" not in " ".join(args):
+    sys.exit(2)  # the new installer must pin the protocol; the old one predates that
+args = args[3:] if args[:1] == ["--proto"] else args
 while args:
     arg = args.pop(0)
     if arg == "-o": out = args.pop(0)
@@ -46,18 +49,44 @@ if out: shutil.copyfile(path, out)
 else: sys.stdout.write(open(path).read())
 """
 
-# Succeeds only for a (digest, source ref) pair recorded as attested.
+# Accepts exactly the command the installer must run (or the old installer's), and succeeds only
+# for a (digest, source ref) pair recorded as attested.
 FAKE_GH = """#!/usr/bin/env python3
 import hashlib, os, sys
 args = sys.argv[1:]
-assert args[:2] == ["attestation", "verify"], args
+new = len(args) == 9 and args[:2] == ["attestation", "verify"] and args[3:8] == [
+    "--repo", "payloadglass/release",
+    "--signer-workflow", "payloadglass/release/.github/workflows/attest.yml",
+    "--source-ref"]
+old = len(args) == 5 and args[:2] == ["attestation", "verify"] and args[3:] == ["--repo", "payloadglass/release"]
+if not (new or old):
+    sys.exit("unexpected gh command")
 digest = hashlib.sha256(open(args[2], "rb").read()).hexdigest()
-ref = args[args.index("--source-ref") + 1] if "--source-ref" in args else ""
 path = os.path.join(os.environ["FIXTURES"], "attested")
 attested = open(path).read().splitlines() if os.path.exists(path) else []
-ok = any(line == f"{digest} {ref}" or (not ref and line.startswith(digest)) for line in attested)
+ok = any(line == f"{digest} {args[8]}" if new else line.startswith(digest) for line in attested)
 sys.exit(0 if ok else 1)
 """
+
+BINARIES = {"sis": ("sis", "sis-cdr-worker"), "estate": ("estate",)}
+
+
+def script(name, version):
+    return f"#!/bin/sh\necho '{name} {version}'\n".encode()
+
+
+def tarball(members):
+    """members: [(name, bytes) or a ready TarInfo]."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for member in members:
+            if isinstance(member, tarfile.TarInfo):
+                tar.addfile(member)
+                continue
+            info = tarfile.TarInfo(member[0])
+            info.size, info.mode = len(member[1]), 0o755
+            tar.addfile(info, io.BytesIO(member[1]))
+    return buffer.getvalue()
 
 
 class Case(unittest.TestCase):
@@ -72,21 +101,23 @@ class Case(unittest.TestCase):
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
         self.manifests = {}
+        for product in validator.PRODUCTS:
+            for channel in validator.CHANNELS:
+                self.manifests[(product, channel)] = {
+                    "schema_version": 1, "product": product, "channel": channel, "current": None, "entries": []
+                }
+                self.save(product, channel)
 
     def serve(self, url, data):
         from urllib.parse import quote
 
         (self.fixtures / quote(url, safe="")).write_bytes(data)
 
-    def publish(self, product, version, channel="stable", current=True, attest=True):
+    def publish(self, product, version, channel="stable", current=True, attest=True, members=None):
         name = f"{product}-v{version}-{PLATFORM}.tar.gz"
-        body = f"#!/bin/sh\necho '{product} {version}'\n".encode()
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-            info = tarfile.TarInfo(product)
-            info.size, info.mode = len(body), 0o755
-            tar.addfile(info, io.BytesIO(body))
-        data = buffer.getvalue()
+        if members is None:
+            members = [(binary, script(binary, version)) for binary in BINARIES[product]]
+        data = tarball(members)
         tag = f"{product}-v{version}"
         url = f"{DOWNLOAD}/{tag}/{name}"
         self.serve(url, data)
@@ -94,10 +125,7 @@ class Case(unittest.TestCase):
         if attest:
             with open(self.fixtures / "attested", "a") as handle:
                 handle.write(f"{digest} refs/tags/{tag}\n")
-        manifest = self.manifests.setdefault(
-            (product, channel),
-            {"schema_version": 1, "product": product, "channel": channel, "current": None, "entries": []},
-        )
+        manifest = self.manifests[(product, channel)]
         entry = {
             "product": product,
             "channel": channel,
@@ -172,7 +200,7 @@ class MixedReleases(Case):
         self.publish("sis", "0.74.0")
         self.manifests[("sis", "stable")]["entries"] = [dict(estate, version="0.74.0", channel="stable")]
         self.save("sis")
-        self.assertRefused(self.install("sis", "stable"), "not bound to this product")
+        self.assertRefused(self.install("sis", "stable"), "entry is bound to another product or channel")
         self.assertIsNone(self.installed("sis"))
 
 
@@ -208,7 +236,7 @@ class Refusals(Case):
         entry = self.publish("sis", "0.74.0")
         entry.update(status="withdrawn", withdrawn_reason="test withdrawal")
         self.save("sis")
-        self.assertRefused(self.install("sis", "stable"), "withdrawn: test withdrawal")
+        self.assertRefused(self.install("sis", "stable"), "is withdrawn in stable: test withdrawal")
         self.assertRefused(self.install("sis", "stable", "0.74.0"), "withdrawn")
         self.assertIsNone(self.installed("sis"))
 
@@ -238,7 +266,7 @@ class Refusals(Case):
         self.publish("sis", "0.74.0")
         tools = self.tmp / "tools"
         tools.mkdir()
-        for tool in ("sh", "env", "uname", "mktemp", "rm", "cat", "awk", "python3", "sha256sum",
+        for tool in ("sh", "env", "uname", "mktemp", "rm", "cat", "awk", "sed", "python3", "sha256sum",
                      "shasum", "perl", "mkdir", "dirname", "cp", "mv"):
             found = shutil.which(tool)
             if found:
@@ -296,6 +324,306 @@ class OldInstallerAgainstNewHome(Case):
     def test_control_the_checksum_file_name_is_what_stops_it(self):
         self.release("SHA256SUMS")
         self.assertInstalls(self.old())
+
+
+class Allowlist(Case):
+    def lib(self, product):
+        return self.tmp / "lib/payloadglass" / product
+
+    def estate_with_bundled_sis(self, version="0.1.0", bundled="0.74.0"):
+        return self.publish("estate", version, members=[
+            ("estate", script("estate", version)),
+            ("sis", script("sis", bundled)),
+            (".payloadglass-sis.version", b"0.0.1\n"),
+            ("LICENSE", b"licence\n"),
+        ])
+
+    def test_estate_cannot_overwrite_an_installed_sis(self):
+        self.publish("sis", "0.75.0")
+        self.assertInstalls(self.install("sis", "stable"))
+        self.estate_with_bundled_sis()
+        result = self.install("estate", "stable")
+        self.assertInstalls(result)
+        self.assertEqual(self.installed("sis"), "sis 0.75.0")
+        self.assertEqual(sorted(p.name for p in self.dest.iterdir()), ["estate", "sis", "sis-cdr-worker"])
+        bundled = self.lib("estate") / "sis"
+        self.assertIn(f"ESTATE_SIS_BIN={bundled}", result.stdout)
+        self.assertEqual(subprocess.run([str(bundled)], capture_output=True, text=True).stdout, "sis 0.74.0\n")
+        self.assertEqual((self.lib("sis") / "version").read_text(), "0.75.0\n")
+        self.assertEqual((self.lib("estate") / "version").read_text(), "0.1.0\n")
+
+    def test_a_bundled_sis_that_is_no_longer_shipped_is_removed(self):
+        self.estate_with_bundled_sis()
+        self.assertInstalls(self.install("estate", "stable"))
+        self.publish("estate", "0.2.0")
+        self.assertInstalls(self.install("estate", "stable"))
+        self.assertFalse((self.lib("estate") / "sis").exists())
+
+    def test_every_declared_executable_is_required(self):
+        self.publish("sis", "0.74.0", members=[("sis", script("sis", "0.74.0"))])
+        self.assertRefused(self.install("sis", "stable"), "archive has no sis-cdr-worker at its root")
+        self.assertFalse(self.dest.exists())
+
+
+class HostileArchives(Case):
+    def refused(self, extra, message):
+        good = [(b, script(b, "0.74.0")) for b in BINARIES["sis"]]
+        self.publish("sis", "0.74.0", members=good + [extra])
+        self.assertRefused(self.install("sis", "stable"), message)
+        self.assertFalse(self.dest.exists())
+
+    def special(self, kind, link=""):
+        info = tarfile.TarInfo("extra")
+        info.type, info.linkname = kind, link
+        return info
+
+    def test_parent_traversal(self):
+        self.refused(("../x", b"x"), "parent traversal in archive")
+
+    def test_absolute_path(self):
+        self.refused(("/tmp/x", b"x"), "absolute path in archive")
+
+    def test_symlink(self):
+        self.refused(self.special(tarfile.SYMTYPE, "/etc/passwd"), "link or special file")
+
+    def test_hardlink(self):
+        self.refused(self.special(tarfile.LNKTYPE, "sis"), "link or special file")
+
+    def test_character_device(self):
+        self.refused(self.special(tarfile.CHRTYPE), "link or special file")
+
+    def test_fifo(self):
+        self.refused(self.special(tarfile.FIFOTYPE), "link or special file")
+
+    def test_two_members_for_one_executable(self):
+        self.refused(("sis", script("sis", "0.74.0")), "two files in the archive claim to be sis")
+
+
+class Bindings(Case):
+    def broken(self, message, **changes):
+        entry = self.publish("sis", "0.74.0")
+        entry.update(changes)
+        self.save("sis")
+        self.assertRefused(self.install("sis", "stable"), message)
+        self.assertFalse(self.dest.exists())
+
+    def test_url_under_another_products_tag(self):
+        self.broken("entry url is not the release asset",
+                    url=f"{DOWNLOAD}/estate-v0.74.0/sis-v0.74.0-{PLATFORM}.tar.gz")
+
+    def test_asset_name_that_escapes(self):
+        self.broken("unusable asset name", asset_name="../x.tar.gz", url=f"{DOWNLOAD}/sis-v0.74.0/../x.tar.gz")
+
+    def test_entry_of_another_channel(self):
+        self.broken("entry is bound to another product or channel", channel="preview")
+
+    def test_attestation_reference_to_another_repository(self):
+        self.broken("no attestation reference bound", attestation={
+            "repo": "someone/else", "signer_workflow": "x", "source_ref": "refs/tags/sis-v0.74.0"})
+
+    def test_manifest_header_of_another_product(self):
+        self.publish("sis", "0.74.0")
+        self.manifests[("sis", "preview")]["product"] = "estate"
+        self.save("sis", "preview")
+        self.assertRefused(self.install("sis", "stable"), "manifest header names another product or channel")
+
+
+class CrossChannel(Case):
+    def both(self):
+        self.publish("sis", "0.74.0")
+        other = self.publish("sis", "0.74.0", channel="preview")
+        return other
+
+    def errors(self):
+        return validator.cross_channel_errors(
+            {c: self.manifests[("sis", c)] for c in validator.CHANNELS})
+
+    def test_withdrawn_in_another_channel(self):
+        other = self.both()
+        self.assertEqual(self.errors(), [])
+        other.update(status="withdrawn", withdrawn_reason="bad build")
+        self.save("sis", "preview")
+        self.assertRefused(self.install("sis", "stable"), "is withdrawn in preview: bad build")
+        self.assertFalse(self.dest.exists())
+        self.assertIn("withdrawn in preview but active in stable", " ".join(self.errors()))
+
+    def test_another_channel_binds_other_bytes(self):
+        other = self.both()
+        other["sha256"] = "0" * 64
+        self.save("sis", "preview")
+        self.assertRefused(self.install("sis", "stable"), "channels disagree about the bytes")
+        self.assertIn("bind different bytes", " ".join(self.errors()))
+
+    def test_the_validator_command_applies_the_cross_channel_rules(self):
+        other = self.both()
+        other["sha256"] = "0" * 64
+        copy = self.tmp / "repo"
+        shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        for channel in ("stable", "preview"):
+            path = copy / f"manifests/sis/{channel}.json"
+            path.write_text(json.dumps(self.manifests[("sis", channel)]))
+        result = subprocess.run(
+            [sys.executable, str(copy / "tests/validate_manifests.py")], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bind different bytes", result.stderr)
+
+
+class Transaction(Case):
+    def upgrade(self):
+        self.publish("sis", "0.74.0")
+        self.assertInstalls(self.install("sis", "stable"))
+        self.publish("sis", "0.75.0")
+
+    def assertUntouched(self):
+        self.assertEqual(self.installed("sis"), "sis 0.74.0")
+        worker = subprocess.run([str(self.dest / "sis-cdr-worker")], capture_output=True, text=True)
+        self.assertEqual(worker.stdout, "sis-cdr-worker 0.74.0\n")
+        self.assertEqual((self.tmp / "lib/payloadglass/sis/version").read_text(), "0.74.0\n")
+        self.assertEqual(list(self.tmp.rglob(".pg-stage-*")), [])
+
+    def test_a_failure_part_way_restores_every_file(self):
+        for failing in ("/sis-cdr-worker", "/version"):
+            with self.subTest(failing=failing):
+                if not self.dest.exists():
+                    self.upgrade()
+                # A python3 whose os.replace fails once, on the way into place.
+                wrapper = self.tmp / "fault.py"
+                wrapper.write_text(
+                    "import os, sys\n"
+                    "real, failed = os.replace, []\n"
+                    "def replace(src, dst):\n"
+                    f"    if str(dst).endswith({failing!r}) and str(src).endswith('.new') and not failed:\n"
+                    "        failed.append(1); raise OSError('injected')\n"
+                    "    real(src, dst)\n"
+                    "os.replace = replace\n"
+                    "args = sys.argv[1:]\n"
+                    "args = args[1:] if args[:1] == ['-I'] else args\n"
+                    "if args[0] == '-c': code, sys.argv = args[1], ['-c'] + args[2:]\n"
+                    "else: code, sys.argv = sys.stdin.read(), args\n"
+                    "exec(compile(code, 'installer', 'exec'), {'__name__': '__main__'})\n")
+                stub = self.bin / "python3"
+                stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{wrapper}" "$@"\n')
+                stub.chmod(0o755)
+                # The test's own curl and gh stubs keep using the real interpreter.
+                for tool in ("curl", "gh"):
+                    text = (self.bin / tool).read_text()
+                    (self.bin / tool).write_text(text.replace("/usr/bin/env python3", sys.executable))
+                self.assertRefused(self.install("sis", "stable"), "injected")
+                self.assertUntouched()
+
+    def test_a_directory_in_the_way_is_refused(self):
+        self.upgrade()
+        (self.dest / "sis-cdr-worker").unlink()
+        (self.dest / "sis-cdr-worker").mkdir()
+        self.assertRefused(self.install("sis", "stable"), "is a directory")
+        self.assertEqual(self.installed("sis"), "sis 0.74.0")
+        self.assertEqual(list((self.dest / "sis-cdr-worker").iterdir()), [])
+
+
+class VersionContract(Case):
+    def test_the_new_binary_must_report_the_manifest_version(self):
+        for output in ("sis 0.73.0", "sis 0.74.0 (abc123)", "0.74.0", "SIS 0.74.0"):
+            with self.subTest(output=output):
+                self.manifests[("sis", "stable")]["entries"] = []
+                self.publish("sis", "0.74.0", members=[
+                    ("sis", f"#!/bin/sh\necho '{output}'\n".encode()),
+                    ("sis-cdr-worker", script("sis-cdr-worker", "0.74.0"))])
+                self.assertRefused(self.install("sis", "stable"), "does not print")
+                self.assertFalse(self.dest.exists())
+
+    def test_an_installed_binary_that_breaks_the_contract_is_not_replaced(self):
+        self.publish("sis", "0.74.0")
+        self.dest.mkdir()
+        (self.dest / "sis").write_text("#!/bin/sh\necho 'sis 0.1.0'\nexit 2\n")
+        (self.dest / "sis").chmod(0o755)
+        self.assertRefused(self.install("sis", "stable"), "cannot tell which sis version")
+
+
+class Platforms(unittest.TestCase):
+    def test_the_schema_allows_exactly_what_the_installer_can_select(self):
+        selected = set()
+        for line in INSTALL.read_text().splitlines():
+            if line.strip().endswith(";;") and 'platform="' in line:
+                selected.update(line.split('platform="')[1].split('"')[0].split())
+        self.assertEqual(set(SCHEMA["$defs"]["entry"]["properties"]["platform"]["enum"]), selected)
+
+
+class ReleaseAssets(Case):
+    def check(self, name, tag="sis-v0.74.0"):
+        assets = self.tmp / "assets"
+        shutil.rmtree(assets, ignore_errors=True)
+        assets.mkdir()
+        (assets / f"sis-v0.74.0-{PLATFORM}.tar.gz").write_bytes(b"x")
+        (assets / name).write_bytes(b"x")
+        return subprocess.run(
+            ["bash", str(ROOT / ".github/check-assets.sh"), tag, str(assets)], capture_output=True, text=True)
+
+    def test_names_a_released_sis_client_would_match(self):
+        for name in ("SHA256SUMS", "sha256sums", "Sha256Sums", "SHA256SUMS.txt", "sis-v0.74.0-checksums.txt",
+                     "CHECKSUMS.TXT", "x.tar.gz.sha256", "release.sha256.sums", ".sha256sums.txt"):
+            with self.subTest(name=name):
+                self.assertNotEqual(self.check(name).returncode, 0)
+
+    def test_allowed_names(self):
+        for name, tag in (("SHA256SUMS.sis", "sis-v0.74.0"), ("SHA256SUMS.estate", "estate-v0.1.0"),
+                          ("notices.txt", "sis-v0.74.0")):
+            with self.subTest(name=name):
+                self.assertInstalls(self.check(name, tag))
+
+    def test_tag_without_a_product(self):
+        self.assertNotEqual(self.check("SHA256SUMS.sis", "v0.74.0").returncode, 0)
+
+    def test_attest_runs_the_check_before_attesting(self):
+        workflow = (ROOT / ".github/workflows/attest.yml").read_text()
+        self.assertLess(workflow.index(".github/check-assets.sh"), workflow.index("attest-build-provenance@"))
+
+
+class HistoryBase(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = temp.name
+        self.git("init", "-q", "-b", "main")
+        self.first = self.commit("one")
+        self.second = self.commit("two")
+        self.git("update-ref", "refs/remotes/origin/main", self.second)
+
+    def git(self, *args):
+        config = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+        return subprocess.run(["git", "-C", self.repo, *config, *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, message):
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def base(self, previous, ref="refs/heads/main", event="push"):
+        return subprocess.run(["bash", str(ROOT / "tests/history_base.sh"), event, previous, ref],
+                              cwd=self.repo, capture_output=True, text=True)
+
+    def test_an_ancestor_is_used(self):
+        self.assertEqual(self.base(self.first).stdout.strip(), self.first)
+
+    def test_unknown_missing_or_zero_on_main_fails(self):
+        for previous in ("1" * 40, "", "0" * 40):
+            with self.subTest(previous=previous):
+                self.assertNotEqual(self.base(previous).returncode, 0)
+
+    def test_a_force_push_fails(self):
+        self.git("reset", "-q", "--hard", self.first)
+        self.commit("rewritten")
+        self.assertNotEqual(self.base(self.second).returncode, 0)
+
+    def test_a_new_branch_compares_with_main(self):
+        self.commit("work")
+        self.assertEqual(self.base("0" * 40, "refs/heads/x").stdout.strip(), self.second)
+
+    def test_the_validator_refuses_an_unknown_base(self):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tests/validate_manifests.py"), "--base", "1" * 40],
+            capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is not a known commit", result.stderr)
 
 
 class Manifests(Case):

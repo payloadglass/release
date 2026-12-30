@@ -3,6 +3,7 @@ name: validate
 on:
   pull_request:
   push:
+    branches: ["**"]
 
 permissions:
   contents: read
@@ -21,13 +22,11 @@ jobs:
       - run: pip install -r tests/requirements.txt
       - name: Validate manifests
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          EVENT: ${{ github.event_name }}
+          PREVIOUS: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
-          if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            python3 tests/validate_manifests.py --base "$BASE"
-          else
-            python3 tests/validate_manifests.py
-          fi
+          base="$(tests/history_base.sh "$EVENT" "$PREVIOUS" "$GITHUB_REF")"
+          python3 tests/validate_manifests.py --base "$base"
       - name: Tests
         run: python3 tests/run.py -v

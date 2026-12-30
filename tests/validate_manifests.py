@@ -46,6 +46,25 @@ def check(manifest, product, channel, schema):
     return errors
 
 
+def cross_channel_errors(manifests):
+    """One product's channels must agree on the bytes and on withdrawal. manifests: {channel: manifest}."""
+    errors, first, withdrawn = [], {}, {}
+    for channel, manifest in sorted(manifests.items()):
+        for entry in manifest["entries"]:
+            key = (entry["version"], entry["platform"])
+            seen_in, seen = first.setdefault(key, (channel, entry))
+            if (seen["asset_name"], seen["sha256"]) != (entry["asset_name"], entry["sha256"]):
+                errors.append(f"{key[0]} {key[1]}: {channel} and {seen_in} bind different bytes")
+            if entry["status"] == "withdrawn":
+                withdrawn.setdefault(key, channel)
+    for channel, manifest in sorted(manifests.items()):
+        for entry in manifest["entries"]:
+            key = (entry["version"], entry["platform"])
+            if entry["status"] == "active" and key in withdrawn:
+                errors.append(f"{key[0]} {key[1]}: withdrawn in {withdrawn[key]} but active in {channel}")
+    return errors
+
+
 def history_errors(old, new):
     """Entries are permanent: only active -> withdrawn may change (P99 rule 4)."""
     by_key = {(e["version"], e["platform"]): e for e in new["entries"]}
@@ -73,10 +92,20 @@ def main():
     expected = {f"manifests/{p}/{c}.json" for p in PRODUCTS for c in CHANNELS}
     found = {p.relative_to(ROOT).as_posix() for p in (ROOT / "manifests").rglob("*") if p.is_file()}
     failures = [f"{p}: missing or unexpected manifest file" for p in sorted(expected ^ found)]
+    if args.base:
+        resolved = subprocess.run(
+            ["git", "-C", str(ROOT), "cat-file", "-e", f"{args.base}^{{commit}}"], capture_output=True
+        )
+        if resolved.returncode != 0:
+            failures.append(f"history: base {args.base} is not a known commit")
+    valid = {}
     for path in sorted(expected & found):
         _, product, filename = path.split("/")
+        channel = filename[: -len(".json")]
         manifest = json.loads((ROOT / path).read_text())
-        errors = check(manifest, product, filename[: -len(".json")], schema)
+        errors = check(manifest, product, channel, schema)
+        if not errors:
+            valid.setdefault(product, {})[channel] = manifest
         if args.base and not errors:
             old = subprocess.run(
                 ["git", "-C", str(ROOT), "show", f"{args.base}:{path}"], capture_output=True, text=True
@@ -84,6 +113,8 @@ def main():
             if old.returncode == 0:
                 errors = history_errors(json.loads(old.stdout), manifest)
         failures += [f"{path}: {e}" for e in errors]
+    for product, manifests in sorted(valid.items()):
+        failures += [f"manifests/{product}: {e}" for e in cross_channel_errors(manifests)]
     for failure in failures:
         print(failure, file=sys.stderr)
     print(f"{len(expected & found)} manifests checked, {len(failures)} problems")
