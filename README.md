@@ -68,37 +68,8 @@ Its record is in `<dir>/.payloadglass/`, which it refuses to use if it is a syml
 another user or breaks that rule.
 If your temporary directory is mounted `noexec`, set `TMPDIR` to one that is not.
 
-### Bundled sis
-
-An Estate entry that ships sis declares which release it is:
-
-```json
-"bundles": [{ "product": "sis", "version": "0.74.0" }]
-```
-
-The installer takes the asset the sis manifests list for that version and the same platform (the
-universal macOS build serves both Mac architectures), checks its digest and attestation exactly as
-for a direct sis install, and requires the bundled `sis` and `sis-cdr-worker` to be byte-identical
-to the files in it. It refuses if no sis manifest lists that version for the platform, if it is
-withdrawn in any channel, if the bundled `sis` does not print `sis <version>`, or if an archive
-carries a sis its entry does not declare. Validation fails while an active Estate entry bundles a
-withdrawn sis, so a sis withdrawal also withdraws (or waits on withdrawing) those Estate entries.
-
-## Bundled sis
-
-An Estate entry that ships sis declares it:
-
-```json
-"bundles": [{ "product": "sis", "version": "0.74.0", "sha256": "<digest of the sis binary file>" }]
-```
-
-The installer refuses unless the bundled binary has that digest, prints `sis <version>`, and that
-version is listed, and withdrawn nowhere, in the sis manifests. It also refuses an archive carrying
-a sis the entry does not declare. The bundled files are covered by the attestation of the Estate
-archive; the provenance of the original is sis's own release attestation. `sis-cdr-worker` is covered
-by the Estate archive digest and attestation only. A version older than the installed one needs
-`--allow-downgrade`. `--insecure-skip-attestation-check` exists for machines without `gh`; with
-unsigned manifests it removes the only independent check.
+#A version older than the installed one needs `--allow-downgrade`. `--insecure-skip-attestation-check` exists for machines
+without `gh`; with unsigned manifests it removes the only independent check.
 
 ## The `--version` contract
 
