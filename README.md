@@ -60,9 +60,12 @@ any step fails. If the installer is killed or restoring also fails (or power is 
 may hold a mix; the installer, when it can, says so and names the `.pg-stage-*` directories holding
 the previous files.
 
-The installer writes only inside the install directory, which must not be group or world writable.
+The installer writes only inside the install directory, which must not be world writable. It may be
+group writable only if you own it, its group is your primary group, that group has your login name and
+nobody else is in it (the Ubuntu and Fedora default); otherwise `chmod go-w` it. The same rule applies
+to the record directories.
 Its record is in `<dir>/.payloadglass/`, which it refuses to use if it is a symlink, belongs to
-another user or is group or world writable.
+another user or breaks that rule.
 If your temporary directory is mounted `noexec`, set `TMPDIR` to one that is not.
 
 ### Bundled sis

@@ -68,6 +68,32 @@ check_version() {
   [ "$status" = 0 ] && [ "$says" = "$3" ] || die "$2 --version in the archive does not print \"$2 $3\""
 }
 
+# open_to_others(info): may anyone but the invoking user write a directory with these stat results?
+# Group write is allowed only for a user private group: the user's own primary group, named after
+# them, with nobody else in it (the Ubuntu and Fedora default, where umask 002 gives mode 775).
+DIRECTORY_RULE='
+import grp, os, pwd, stat
+
+
+def open_to_others(info):
+    if info.st_mode & stat.S_IWOTH:
+        return True
+    if not info.st_mode & stat.S_IWGRP:
+        return False
+    try:
+        user = pwd.getpwuid(os.geteuid())
+        group = grp.getgrgid(info.st_gid)
+    except KeyError:
+        return True
+    return not (
+        info.st_uid == user.pw_uid
+        and info.st_gid == user.pw_gid
+        and group.gr_name == user.pw_name
+        and not group.gr_mem
+        and all(other.pw_name == user.pw_name for other in pwd.getpwall() if other.pw_gid == info.st_gid)
+    )
+'
+
 # verified_download <file> <url> <sha256> <source_ref>: the checks every downloaded release passes.
 verified_download() {
   fetch "$1" "$2" || die "could not download $2"
@@ -198,12 +224,13 @@ main() {
 
   # Installer state lives inside the install directory and must not be someone else's to change.
   state="$dir/.payloadglass/$product"
-  python3 -I - "$dir" "$dir/.payloadglass" "$state" "$state/sis" "$state/version" <<'PY' || die "refusing to install into $dir"
+  python3 -I - "$DIRECTORY_RULE" "$dir" "$dir/.payloadglass" "$state" "$state/sis" "$state/version" <<'PY' || die "refusing to install into $dir"
 import os, stat, sys
 
-directory, *paths = sys.argv[1:]
+exec(sys.argv[1])
+directory, *paths = sys.argv[2:]
 try:
-    if os.stat(directory).st_mode & 0o022:
+    if open_to_others(os.stat(directory)):
         sys.exit(f"Error: the install directory {directory} is writable by group or others (chmod go-w it)")
 except FileNotFoundError:
     pass
@@ -217,8 +244,8 @@ for index, path in enumerate(paths):
         sys.exit(f"Error: {path} is a symlink")
     if info.st_uid != os.geteuid():
         sys.exit(f"Error: {path} is owned by another user")
-    if info.st_mode & 0o022:
-        sys.exit(f"Error: {path} is writable by group or others")
+    if open_to_others(info) if stat.S_ISDIR(info.st_mode) else info.st_mode & 0o022:
+        sys.exit(f"Error: {path} is writable by group or others (chmod go-w it)")
     if not wanted(info.st_mode):
         sys.exit(f"Error: {path} is not the expected kind of file")
 PY
@@ -410,10 +437,11 @@ PY
   # Its exit status: 0 installed, 1 nothing changed or everything restored, anything else unknown.
   trap '' INT TERM HUP QUIT
   status=0
-  python3 -I - "$tmp/unpacked" "$dir" "$product" "$version" "$private_files" <<'PY' || status=$?
+  python3 -I - "$DIRECTORY_RULE" "$tmp/unpacked" "$dir" "$product" "$version" "$private_files" <<'PY' || status=$?
 import os, signal, stat, sys
 
-unpacked, directory, product, version, private_files = sys.argv[1:]
+exec(sys.argv[1])
+unpacked, directory, product, version, private_files = sys.argv[2:]
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 done = []  # (destination directory fd, name, previous copy or None)
 
@@ -432,8 +460,8 @@ def private_to_us(fd, path):
     info = os.fstat(fd)
     if info.st_uid != os.geteuid():
         sys.exit(f"Error: {path} is owned by another user")
-    if info.st_mode & 0o022:
-        sys.exit(f"Error: {path} is writable by group or others")
+    if open_to_others(info):
+        sys.exit(f"Error: {path} is writable by group or others (chmod go-w it)")
 
 
 def open_install_dir():
@@ -445,8 +473,8 @@ def open_install_dir():
         os.mkdir(path)
         os.chmod(path, 0o755)  # whatever the umask
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    if os.fstat(fd).st_mode & 0o022:
-        sys.exit(f"Error: the install directory {directory} is writable by group or others")
+    if open_to_others(os.fstat(fd)):
+        sys.exit(f"Error: the install directory {directory} is writable by group or others (chmod go-w it)")
     return fd
 
 

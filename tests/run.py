@@ -935,7 +935,7 @@ class Directories(Case):
     def test_an_install_directory_others_can_write(self):
         self.publish("sis", "0.74.0")
         self.dest.mkdir()
-        for mode in (0o777, 0o1777, 0o775, 0o757):
+        for mode in (0o777, 0o1777, 0o757):
             with self.subTest(mode=oct(mode)):
                 self.dest.chmod(mode)
                 result = self.install("sis", "stable")
@@ -997,6 +997,114 @@ class Directories(Case):
                 expected = work / directory / ".payloadglass/estate/sis/sis"
                 self.assertIn(f"ESTATE_SIS_BIN={expected}\n", result.stdout)
                 self.assertTrue(expected.is_file())
+
+
+class UserPrivateGroup(Case):
+    """Group-writable directories, against a fake account database."""
+
+    def setUp(self):
+        super().setUp()
+        self.publish("sis", "0.74.0")
+        self.dest.mkdir()
+
+    def accounts(self, login="me", uid=None, primary=None, group="me", members=(), others=(), known=True):
+        uid = os.geteuid() if uid is None else uid
+        primary = self.dest.stat().st_gid if primary is None else primary
+        self.inject(
+            "import collections, grp, pwd\n"
+            "User = collections.namedtuple('User', 'pw_name pw_uid pw_gid')\n"
+            "Group = collections.namedtuple('Group', 'gr_name gr_gid gr_mem')\n"
+            f"me = User({login!r}, {uid}, {primary})\n"
+            "pwd.getpwuid = lambda _: me\n"
+            f"pwd.getpwall = lambda: [me] + [User(n, 4243, {primary}) for n in {list(others)!r}]\n"
+            "def getgrgid(gid):\n"
+            f"    if not {known}: raise KeyError(gid)\n"
+            f"    return Group({group!r}, gid, {list(members)!r})\n"
+            "grp.getgrgid = getgrgid\n")
+
+    def directories(self):
+        return [self.dest, self.dest / ".payloadglass", self.state("sis")]
+
+    def open_up(self, mode=0o775):
+        self.state("sis").mkdir(parents=True, exist_ok=True)
+        for path in self.directories():
+            path.chmod(mode)
+
+    def refused_everywhere(self, mode=0o775, **accounts):
+        """Each directory alone at `mode` is refused, with the hint, before anything is installed."""
+        self.accounts(**accounts)
+        self.open_up(0o755)
+        for path in self.directories():
+            with self.subTest(path=path.name):
+                path.chmod(mode)
+                result = self.install("sis", "stable")
+                self.assertRefused(result, "is writable by group or others (chmod go-w it)")
+                self.assertFalse((self.dest / "sis").exists())
+                path.chmod(0o755)
+
+    def test_a_user_private_group_is_accepted(self):
+        self.accounts()
+        self.open_up()
+        for _ in range(2):
+            self.assertInstalls(self.install("sis", "stable"))
+        self.assertEqual(self.installed("sis"), "sis 0.74.0")
+
+    def test_world_writable_is_refused_even_so(self):
+        for mode in (0o777, 0o757, 0o1777):
+            self.refused_everywhere(mode)
+
+    def test_a_group_with_another_member(self):
+        self.refused_everywhere(members=("you",))
+
+    def test_a_group_that_is_another_users_primary_group(self):
+        self.refused_everywhere(others=("you",))
+
+    def test_a_group_that_is_not_the_primary_group(self):
+        self.refused_everywhere(primary=self.tmp.stat().st_gid + 1)
+
+    def test_a_primary_group_not_named_after_the_user(self):
+        self.refused_everywhere(group="staff")
+
+    def test_a_directory_the_user_does_not_own(self):
+        self.accounts(uid=os.geteuid() + 1)
+        self.dest.chmod(0o775)
+        self.assertRefused(self.install("sis", "stable"), "is writable by group or others (chmod go-w it)")
+        self.assertFalse((self.dest / "sis").exists())
+
+    def test_a_group_that_cannot_be_looked_up(self):
+        self.refused_everywhere(known=False)
+
+    def test_a_hostile_install_directory_is_refused_before_anything_is_verified(self):
+        self.accounts(members=("you",))
+        called = self.tmp / "gh-called"
+        gh = self.bin / "gh"
+        gh.write_text(gh.read_text().replace(
+            "args = sys.argv[1:]\n", f"args = sys.argv[1:]\nopen({str(called)!r}, 'w').close()\n"))
+        self.dest.chmod(0o775)
+        self.assertRefused(self.install("sis", "stable"), "is writable by group or others (chmod go-w it)")
+        self.assertFalse(called.exists())
+
+    def test_the_version_record_may_not_be_group_writable(self):
+        self.accounts()
+        self.assertInstalls(self.install("sis", "stable"))
+        (self.state("sis") / "version").chmod(0o664)
+        self.assertRefused(self.install("sis", "stable"), "version is writable by group or others")
+
+    def test_the_install_step_applies_the_same_rule(self):
+        """A directory opened to a shared group after the early check."""
+        for index, path in enumerate(self.directories()):
+            with self.subTest(path=path.name):
+                self.state("sis").mkdir(parents=True, exist_ok=True)
+                for each in self.directories():
+                    each.chmod(0o755)
+                self.accounts(members=("you",))
+                gh = self.bin / "gh"
+                original = gh.read_text()
+                gh.write_text(original.replace(
+                    "args = sys.argv[1:]\n", f"args = sys.argv[1:]\nos.chmod({str(path)!r}, 0o775)\n"))
+                self.assertRefused(self.install("sis", "stable"), "is writable by group or others (chmod go-w it)")
+                self.assertFalse((self.dest / "sis").exists())
+                gh.write_text(original)
 
 
 class State(Case):
@@ -1062,13 +1170,6 @@ class State(Case):
         def prepare(state, outside):
             state.mkdir()
             state.chmod(0o757)
-
-        self.hostile("is writable by group or others", prepare)
-
-    def test_group_writable_state(self):
-        def prepare(state, outside):
-            state.mkdir()
-            state.chmod(0o775)
 
         self.hostile("is writable by group or others", prepare)
 
