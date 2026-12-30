@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Validate every channel manifest: the JSON Schema, then the rules a schema cannot express.
+
+--base <git-ref> also checks that no entry present at that ref was removed or rewritten.
+"""
+
+import argparse
+import json
+import pathlib
+import subprocess
+import sys
+
+import jsonschema
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+PRODUCTS = ("sis", "estate")
+CHANNELS = ("stable", "preview", "evaluation")
+DOWNLOAD = "https://github.com/payloadglass/release/releases/download"
+
+
+def check(manifest, product, channel, schema):
+    errors = [e.message for e in jsonschema.Draft202012Validator(schema).iter_errors(manifest)]
+    if errors:
+        return errors
+    if (manifest["product"], manifest["channel"]) != (product, channel):
+        errors.append("product/channel do not match the file path")
+    seen = set()
+    for entry in manifest["entries"]:
+        label = f"{entry['version']} {entry['platform']}"
+        tag = f"{product}-v{entry['version']}"
+        if (entry["product"], entry["channel"]) != (product, channel):
+            errors.append(f"{label}: entry is bound to another product or channel")
+        if entry["url"] != f"{DOWNLOAD}/{tag}/{entry['asset_name']}":
+            errors.append(f"{label}: url must be the asset under tag {tag}")
+        if entry["attestation"]["source_ref"] != f"refs/tags/{tag}":
+            errors.append(f"{label}: attestation source_ref must be refs/tags/{tag}")
+        key = (entry["version"], entry["platform"])
+        if key in seen:
+            errors.append(f"{label}: duplicate entry")
+        seen.add(key)
+    current = manifest["current"]
+    if current is not None and not any(
+        e["version"] == current and e["status"] == "active" for e in manifest["entries"]
+    ):
+        errors.append(f"current {current} has no active entry")
+    return errors
+
+
+def history_errors(old, new):
+    """Entries are permanent: only active -> withdrawn may change (P99 rule 4)."""
+    by_key = {(e["version"], e["platform"]): e for e in new["entries"]}
+    errors = []
+    for entry in old["entries"]:
+        label = f"{entry['version']} {entry['platform']}"
+        now = by_key.get((entry["version"], entry["platform"]))
+        if now is None:
+            errors.append(f"{label}: entry removed; mark it withdrawn instead")
+            continue
+        fixed = ("product", "channel", "asset_name", "url", "sha256", "attestation")
+        if any(now[k] != entry[k] for k in fixed):
+            errors.append(f"{label}: a published entry was rewritten")
+        if entry["status"] == "withdrawn" and now["status"] != "withdrawn":
+            errors.append(f"{label}: a withdrawn entry cannot be reactivated")
+    return errors
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base")
+    args = parser.parse_args()
+    schema = json.loads((ROOT / "schema/channel-manifest.schema.json").read_text())
+    jsonschema.Draft202012Validator.check_schema(schema)
+    expected = {f"manifests/{p}/{c}.json" for p in PRODUCTS for c in CHANNELS}
+    found = {p.relative_to(ROOT).as_posix() for p in (ROOT / "manifests").rglob("*") if p.is_file()}
+    failures = [f"{p}: missing or unexpected manifest file" for p in sorted(expected ^ found)]
+    for path in sorted(expected & found):
+        _, product, filename = path.split("/")
+        manifest = json.loads((ROOT / path).read_text())
+        errors = check(manifest, product, filename[: -len(".json")], schema)
+        if args.base and not errors:
+            old = subprocess.run(
+                ["git", "-C", str(ROOT), "show", f"{args.base}:{path}"], capture_output=True, text=True
+            )
+            if old.returncode == 0:
+                errors = history_errors(json.loads(old.stdout), manifest)
+        failures += [f"{path}: {e}" for e in errors]
+    for failure in failures:
+        print(failure, file=sys.stderr)
+    print(f"{len(expected & found)} manifests checked, {len(failures)} problems")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

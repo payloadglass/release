@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Payload Glass channel manifest",
+  "description": "One manifest per product and channel. Unsigned: signing is deferred.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "product", "channel", "current", "entries"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "product": { "$ref": "#/$defs/product" },
+    "channel": { "$ref": "#/$defs/channel" },
+    "current": {
+      "description": "Version installed when none is named. Changing it is how a release is promoted or rolled back.",
+      "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/version" }]
+    },
+    "entries": { "type": "array", "items": { "$ref": "#/$defs/entry" } }
+  },
+  "$defs": {
+    "product": { "enum": ["sis", "estate"] },
+    "channel": { "enum": ["stable", "preview", "evaluation"] },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$"
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["product", "channel", "version", "platform", "asset_name", "url", "sha256", "attestation", "status"],
+      "properties": {
+        "product": { "$ref": "#/$defs/product" },
+        "channel": { "$ref": "#/$defs/channel" },
+        "version": { "$ref": "#/$defs/version" },
+        "platform": {
+          "enum": [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "universal-apple-darwin",
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "any"
+          ]
+        },
+        "asset_name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+        "url": { "type": "string", "pattern": "^https://github\\.com/payloadglass/release/releases/download/" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "attestation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repo", "signer_workflow", "source_ref"],
+          "properties": {
+            "repo": { "const": "payloadglass/release" },
+            "signer_workflow": { "const": "payloadglass/release/.github/workflows/attest.yml" },
+            "source_ref": { "type": "string", "pattern": "^refs/tags/(sis|estate)-v" }
+          }
+        },
+        "status": { "enum": ["active", "withdrawn"] },
+        "withdrawn_reason": { "type": "string", "minLength": 1 }
+      },
+      "if": { "properties": { "status": { "const": "withdrawn" } } },
+      "then": { "required": ["withdrawn_reason"] }
+    }
+  }
+}
