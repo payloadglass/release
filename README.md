@@ -49,14 +49,33 @@ No channel lists a version yet, so the installer currently refuses with "no curr
 It installs to `~/.local/bin` (`--dir` to change) and installs nothing unless the product, channel,
 version, platform, digest and attestation all match. Only these files are installed:
 
-| product | into the install directory | into `<dir>/../lib/payloadglass/<product>/` (not on PATH) |
+| product | into the install directory | into `<dir>/.payloadglass/estate/sis/` (not on PATH) |
 |---|---|---|
 | sis | `sis`, `sis-cdr-worker` | |
-| estate | `estate` | a bundled `sis` and `sis-cdr-worker`, if the archive has them |
+| estate | `estate` | a bundled `sis` and `sis-cdr-worker`, if the manifest entry declares them |
 
 Licences, notices and everything else stay in the archive. To use a bundled sis, set
 `ESTATE_SIS_BIN` to the path the installer prints. The files are replaced together, and restored if
-any step fails (a power cut or `kill -9` part way through is not covered). A version older than the installed one needs
+any step fails (a power cut or `kill -9` part way through is not covered). If restoring also fails,
+the installer says so and names the directory holding the previous files.
+
+The installer writes only inside the install directory; its record is in `<dir>/.payloadglass/`,
+which it refuses to use if it is a symlink, belongs to another user or is group or world writable.
+If your temporary directory is mounted `noexec`, set `TMPDIR` to one that is not.
+
+### Bundled sis
+
+An Estate entry that ships sis declares it:
+
+```json
+"bundles": [{ "product": "sis", "version": "0.74.0", "sha256": "<digest of the sis binary file>" }]
+```
+
+The installer refuses unless the bundled binary has that digest, prints `sis <version>`, and that
+version is listed, and withdrawn nowhere, in the sis manifests. It also refuses an archive carrying
+a sis the entry does not declare. The bundled files are covered by the attestation of the Estate
+archive; the provenance of the original is sis's own release attestation. `sis-cdr-worker` is covered
+by the Estate archive digest and attestation only. A version older than the installed one needs
 `--allow-downgrade`. `--insecure-skip-attestation-check` exists for machines without `gh`; with
 unsigned manifests it removes the only independent check.
 
@@ -119,7 +138,10 @@ gh attestation verify <asset_name> --repo payloadglass/release \
 
 **Withdraw** by setting `status` to `withdrawn` with a `withdrawn_reason`, in every channel that
 lists the version, and moving `current` off it (validation fails otherwise, and the installer refuses
-a version withdrawn in any channel). A version and platform has the same bytes in every channel. Never delete or rewrite an entry. **Roll back** by
+a version withdrawn in any channel). A version and platform has the same bytes in every channel.
+Withdrawal also follows the digest: a `sha256` withdrawn anywhere in a product's manifests is refused
+under every version, platform alias and channel. Withdrawing a sis version also stops Estate entries
+that bundle it from installing. Never delete or rewrite an entry. **Roll back** by
 setting `current` to an older active version; installed machines move only with `--allow-downgrade`.
 
 ## Tests

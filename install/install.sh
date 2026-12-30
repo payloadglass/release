@@ -11,7 +11,8 @@ CHANNELS="stable preview evaluation"
 # What each product installs. This is the only place it is declared; nothing else in an archive is
 # installed. *_BIN goes into the install directory and every file listed must be at the archive root.
 # *_PRIVATE is optional, may be anywhere in the archive, and goes into
-# <dir>/../lib/payloadglass/<product>/, which is not on PATH.
+# <dir>/.payloadglass/<product>/sis/, which is not on PATH. It is only installed when the manifest
+# entry declares it under "bundles". The installer writes nothing outside <dir>.
 SIS_BIN="sis sis-cdr-worker"
 SIS_PRIVATE=""
 ESTATE_BIN="estate"
@@ -50,11 +51,21 @@ fetch() {
 
 # The --version contract: exit 0, and the first line is exactly "<product> <version>".
 reported_version() {
-  output="$("$1" --version </dev/null 2>/dev/null)" || return 0
+  output="$("$1" --version </dev/null 2>/dev/null)" || return
   line="$(printf '%s\n' "$output" | sed -n 1p)"
   case "$line" in
     "$2 "*) printf '%s\n' "${line#"$2 "}" ;;
   esac
+}
+
+# check_version <binary> <product> <version>
+check_version() {
+  status=0
+  says="$(reported_version "$1" "$2")" || status=$?
+  case "$status" in
+    126 | 127) die "could not execute the downloaded $2 to check its version. If $(dirname "$tmp") is mounted noexec, set TMPDIR to a directory that allows execution" ;;
+  esac
+  [ "$status" = 0 ] && [ "$says" = "$3" ] || die "$2 --version in the archive does not print \"$2 $3\""
 }
 
 main() {
@@ -108,7 +119,7 @@ main() {
     die "the GitHub CLI (gh) is required to verify the attestation. Install it and run 'gh auth login', or accept the risk with --insecure-skip-attestation-check"
   fi
 
-  tmp="$(mktemp -d)"
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/payloadglass.XXXXXX")"
   trap 'rm -rf "$tmp"' EXIT
 
   # Every channel of this product: a version withdrawn in any of them is withdrawn.
@@ -117,14 +128,44 @@ main() {
       die "could not fetch the $product $name manifest"
   done
 
-  lib="$(python3 -I -c 'import os, sys; print(os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])), "lib", "payloadglass", sys.argv[2]))' "$dir" "$product")"
+  # Sis manifests are only needed if an Estate entry bundles sis; the resolver refuses then.
+  if [ "$product" = estate ]; then
+    for name in $CHANNELS; do
+      fetch "$tmp/sis-$name.json" "$MANIFEST_BASE/sis/$name.json" || rm -f "$tmp/sis-$name.json"
+    done
+  fi
+
+  # Installer state lives inside the install directory and must not be someone else's to change.
+  state="$dir/.payloadglass/$product"
+  python3 -I - "$dir/.payloadglass" "$state" "$state/sis" "$state/version" <<'PY' || die "refusing to use the installer state in $dir/.payloadglass"
+import os, stat, sys
+
+paths = sys.argv[1:]
+for index, path in enumerate(paths):
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        continue
+    wanted = stat.S_ISREG if index == len(paths) - 1 else stat.S_ISDIR
+    if stat.S_ISLNK(info.st_mode):
+        sys.exit(f"Error: {path} is a symlink")
+    if info.st_uid != os.geteuid():
+        sys.exit(f"Error: {path} is owned by another user")
+    if info.st_mode & 0o022:
+        sys.exit(f"Error: {path} is writable by group or others")
+    if not wanted(info.st_mode):
+        sys.exit(f"Error: {path} is not the expected kind of file")
+PY
+
   # The installed version is the newer of what this installer recorded and what the binary says.
-  recorded=""
-  if [ -f "$lib/version" ]; then recorded="$(cat "$lib/version")"; fi
-  reported=""
-  if [ -f "$dir/$product" ] && [ -x "$dir/$product" ]; then
-    reported="$(reported_version "$dir/$product" "$product")"
-    [ -n "$reported" ] || reported="unknown"
+  # A record without its binary is stale and ignored.
+  recorded="" reported=""
+  if [ -f "$dir/$product" ]; then
+    if [ -f "$state/version" ]; then recorded="$(cat "$state/version")"; fi
+    if [ -x "$dir/$product" ]; then
+      reported="$(reported_version "$dir/$product" "$product")" || reported=""
+      [ -n "$reported" ] || reported="unknown"
+    fi
   fi
 
   python3 -I - "$tmp" "$product" "$channel" "$version" "$platform" \
@@ -170,14 +211,42 @@ try:
     if len(matches) != 1:
         refuse(f"{product} {channel} has no single entry for {version} on {platforms}")
     entry = matches[0]
+    bundles = entry.get("bundles", [])
     for name, manifest in manifests.items():
         for other in manifest["entries"]:
             if (other["version"], other["platform"]) != (version, platform):
                 continue
             if other["status"] != "active":
                 refuse(f"{product} {version} is {other['status']} in {name}: {other.get('withdrawn_reason', '')}")
-            if (other["asset_name"], other["sha256"]) != (entry["asset_name"], entry["sha256"]):
+            if (other["asset_name"], other["sha256"], other.get("bundles", [])) != (entry["asset_name"], entry["sha256"], bundles):
                 refuse(f"channels disagree about the bytes of {product} {version}: {channel} and {name}")
+    # Withdrawn bytes stay withdrawn under any version, platform alias or channel.
+    for name, manifest in manifests.items():
+        for other in manifest["entries"]:
+            if other["status"] != "active" and other["sha256"] == entry["sha256"]:
+                refuse(f"these bytes were withdrawn in {name} as {other['version']} {other['platform']}")
+    bundle = None
+    if bundles:
+        if product != "estate" or len(bundles) != 1 or bundles[0]["product"] != "sis":
+            refuse("only an estate entry may bundle, and only one sis")
+        bundle = bundles[0]
+        if key(bundle["version"]) is None or not re.fullmatch(r"[0-9a-f]{64}", bundle["sha256"]):
+            refuse("the bundled sis has a malformed version or sha256")
+        released = []
+        for name in channels.split():
+            try:
+                with open(f"{directory}/sis-{name}.json", encoding="utf-8") as handle:
+                    other = json.load(handle)
+            except OSError:
+                refuse(f"could not fetch the sis {name} manifest to check the bundled sis")
+            if (other["product"], other["channel"]) != ("sis", name):
+                refuse(f"the sis {name} manifest header names another product or channel")
+            released += [(name, e) for e in other["entries"] if e["version"] == bundle["version"]]
+        if not released:
+            refuse(f"the bundled sis {bundle['version']} is not in any sis manifest")
+        for name, other in released:
+            if other["status"] != "active":
+                refuse(f"the bundled sis {bundle['version']} is withdrawn in sis {name}")
     tag = f"{product}-v{version}"
     name = entry["asset_name"]
     if (entry["product"], entry["channel"]) != (product, channel):
@@ -209,9 +278,10 @@ if allow != "1":
             refuse(f"{version} is older than the installed {installed}; use --allow-downgrade to do this on purpose")
 
 print(version, name, url, entry["sha256"], f"refs/tags/{tag}", platform, sep="\n")
+print(bundle["version"] if bundle else "-", bundle["sha256"] if bundle else "-", sep="\n")
 PY
 
-  { read -r version; read -r name; read -r url; read -r sha256; read -r source_ref; read -r platform; } <"$tmp/resolved"
+  { read -r version; read -r name; read -r url; read -r sha256; read -r source_ref; read -r platform; read -r bundle_version; read -r bundle_sha256; } <"$tmp/resolved"
 
   archive="$tmp/$name"
   fetch "$archive" "$url" || die "could not download $url"
@@ -270,50 +340,83 @@ with tarfile.open(archive, "r:gz") as tar:
         os.chmod(target, 0o755)
 PY
 
-  # The new binary must say it is what the manifest says it is.
-  says="$(reported_version "$tmp/unpacked/bin/$product" "$product")"
-  [ "$says" = "$version" ] ||
-    die "$product --version in the archive does not print \"$product $version\""
+  if [ "$bundle_version" = "-" ]; then
+    [ ! -d "$tmp/unpacked/private" ] || die "the archive bundles sis but the manifest entry does not declare it"
+  else
+    bundled="$tmp/unpacked/private/sis"
+    [ -f "$bundled" ] || die "the manifest entry declares a bundled sis but the archive has none"
+    actual="$($hash_cmd "$bundled" | awk '{ print $1 }')"
+    [ "$actual" = "$bundle_sha256" ] || die "sha256 mismatch for the bundled sis"
+    check_version "$bundled" sis "$bundle_version"
+  fi
 
-  # All or nothing: stage next to each destination, rename into place, undo on any failure.
-  python3 -I - "$tmp/unpacked" "$dir" "$lib" "$version" "$private_files" <<'PY' || die "installation failed; the previous files were restored"
+  # The new binary must say it is what the manifest says it is.
+  check_version "$tmp/unpacked/bin/$product" "$product" "$version"
+
+  # All or nothing: stage next to each destination, rename into place, undo on any failure. From here
+  # the shell ignores signals; the step below handles them until the files are in place.
+  trap '' INT TERM HUP
+  status=0
+  python3 -I - "$tmp/unpacked" "$dir" "$state" "$version" "$private_files" <<'PY' || status=$?
 import os, shutil, signal, sys, tempfile
 
-unpacked, directory, lib, version, private_files = sys.argv[1:]
+unpacked, directory, state, version, private_files = sys.argv[1:]
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def ignore_signals():
+    for number in SIGNALS:
+        signal.signal(number, signal.SIG_IGN)
 
 
 def stop(signum, frame):
-    sys.exit(f"Error: interrupted by signal {signum}")
+    ignore_signals()  # a second signal must not interrupt the rollback
+    sys.exit(f"interrupted by signal {signum}")
 
 
-for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+for number in SIGNALS:
     signal.signal(number, stop)
 
+private = os.path.join(state, "sis")
 # (destination, staged source or None to remove)
 plan = []
-for kind, target in (("bin", directory), ("private", lib)):
+for kind, target in (("bin", directory), ("private", private)):
     source = os.path.join(unpacked, kind)
     names = sorted(os.listdir(source)) if os.path.isdir(source) else []
     plan += [(os.path.join(target, n), os.path.join(source, n)) for n in names]
     if kind == "private":
         # A bundled component the new release no longer carries must not stay behind.
-        stale = [n for n in private_files.split() if n not in names and os.path.lexists(os.path.join(lib, n))]
-        plan += [(os.path.join(lib, n), None) for n in stale]
+        stale = [n for n in private_files.split() if n not in names and os.path.lexists(os.path.join(target, n))]
+        plan += [(os.path.join(target, n), None) for n in stale]
 record = os.path.join(unpacked, "version")
 with open(record, "w", encoding="utf-8") as handle:
     handle.write(version + "\n")
-plan.append((os.path.join(lib, "version"), record))
+os.chmod(record, 0o644)
+plan.append((os.path.join(state, "version"), record))
 
 for destination, _ in plan:
     if os.path.isdir(destination):
         sys.exit(f"Error: {destination} is a directory")
 
-stages, staged, done = {}, [], []
+
+def make_parents(path):
+    os.makedirs(directory, exist_ok=True)
+    current = directory
+    for part in os.path.relpath(path, directory).split(os.sep):
+        if part == ".":
+            continue
+        current = os.path.join(current, part)
+        if not os.path.isdir(current):
+            os.mkdir(current)
+            os.chmod(current, 0o755)  # whatever the umask, so the state check accepts it next time
+
+
+stages, staged, done, unrestored = {}, [], [], []
 try:
     for index, (destination, source) in enumerate(plan):
         parent = os.path.dirname(destination)
         if parent not in stages:
-            os.makedirs(parent, exist_ok=True)
+            make_parents(parent)
             stages[parent] = tempfile.mkdtemp(prefix=".pg-stage-", dir=parent)
         new = old = None
         if source:
@@ -329,21 +432,42 @@ try:
             os.replace(new, destination)
         else:
             os.unlink(destination)
+    ignore_signals()  # installed: nothing after this may report failure
 except BaseException as error:
+    ignore_signals()
     for destination, old in reversed(done):
-        if old:
-            os.replace(old, destination)
-        elif os.path.lexists(destination):
-            os.unlink(destination)
-    sys.exit(f"Error: {error}")
+        try:
+            if old:
+                os.replace(old, destination)
+            elif os.path.lexists(destination):
+                os.unlink(destination)
+        except BaseException as failure:
+            unrestored.append(destination)
+            print(f"Error: could not restore {destination}: {failure}", file=sys.stderr)
+    print(f"Error: {error}", file=sys.stderr)
+    if unrestored:
+        for stage in stages.values():
+            print(f"Previous files are kept in {stage}", file=sys.stderr)
+        sys.exit(3)
+    sys.exit(1)
 finally:
-    for stage in stages.values():
-        shutil.rmtree(stage, ignore_errors=True)
+    if not unrestored:
+        for stage in stages.values():
+            shutil.rmtree(stage, ignore_errors=True)
 PY
+  case "$status" in
+    0) ;;
+    3)
+      echo "Error: installation failed and could NOT be fully undone. $dir holds a mix of old and new files; restore them from the directories named above." >&2
+      exit 1
+      ;;
+    *) die "installation failed; the previous files were restored" ;;
+  esac
 
   echo "Installed $product $version ($channel, $platform) to $dir"
-  if [ "$product" = estate ] && [ -f "$lib/sis" ]; then
-    echo "Bundled sis is at $lib/sis; point Estate at it with ESTATE_SIS_BIN=$lib/sis"
+  if [ "$product" = estate ] && [ -f "$state/sis/sis" ]; then
+    bundled="$(cd "$state/sis" && pwd)/sis"
+    echo "Bundled sis is at $bundled; point Estate at it with ESTATE_SIS_BIN=$bundled"
   fi
 }
 

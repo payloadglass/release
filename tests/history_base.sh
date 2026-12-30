@@ -10,12 +10,15 @@ fail() {
   exit 1
 }
 
-if [ "$event" = push ] && [ "$previous" = "$zero" ]; then
-  # A new branch has no previous sha: compare with where it left main. main itself is never new.
-  [ "$ref" != refs/heads/main ] || fail "main was created anew"
-  previous="$(git merge-base origin/main HEAD)" || fail "the branch shares no history with main"
+usable() {
+  [ -n "$1" ] && [ "$1" != "$zero" ] && git cat-file -e "$1^{commit}" 2>/dev/null &&
+    git merge-base --is-ancestor "$1" HEAD
+}
+
+if ! usable "$previous"; then
+  # main is strict. Another ref (a new or rewritten branch) is compared with where it left main.
+  [ "$ref" != refs/heads/main ] ||
+    fail "previous commit '$previous' of main ($event) is unknown or not an ancestor of HEAD (force push?)"
+  previous="$(git merge-base origin/main HEAD)" || fail "$ref shares no history with main"
 fi
-[ -n "$previous" ] || fail "no previous commit given"
-git cat-file -e "$previous^{commit}" 2>/dev/null || fail "$previous is unknown (history rewritten?)"
-git merge-base --is-ancestor "$previous" HEAD || fail "$previous is not an ancestor of HEAD (force push?)"
 printf '%s\n' "$previous"
