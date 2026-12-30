@@ -48,20 +48,58 @@ def check(manifest, product, channel, schema):
 
 def cross_channel_errors(manifests):
     """One product's channels must agree on the bytes and on withdrawal. manifests: {channel: manifest}."""
-    errors, first, withdrawn = [], {}, {}
+    errors, first, withdrawn, digests = [], {}, {}, {}
     for channel, manifest in sorted(manifests.items()):
         for entry in manifest["entries"]:
             key = (entry["version"], entry["platform"])
             seen_in, seen = first.setdefault(key, (channel, entry))
-            if (seen["asset_name"], seen["sha256"]) != (entry["asset_name"], entry["sha256"]):
+            bound = ("asset_name", "sha256", "bundles")
+            if any(seen.get(k) != entry.get(k) for k in bound):
                 errors.append(f"{key[0]} {key[1]}: {channel} and {seen_in} bind different bytes")
             if entry["status"] == "withdrawn":
                 withdrawn.setdefault(key, channel)
+                digests.setdefault(entry["sha256"], channel)
     for channel, manifest in sorted(manifests.items()):
         for entry in manifest["entries"]:
             key = (entry["version"], entry["platform"])
             if entry["status"] == "active" and key in withdrawn:
                 errors.append(f"{key[0]} {key[1]}: withdrawn in {withdrawn[key]} but active in {channel}")
+            elif entry["status"] == "active" and entry["sha256"] in digests:
+                errors.append(
+                    f"{key[0]} {key[1]}: active in {channel} with a sha256 withdrawn in {digests[entry['sha256']]}"
+                )
+    return errors
+
+
+def bundle_errors(products):
+    """A bundle must name a release its product lists for that platform, and an active one a release
+    that is not withdrawn. products: {product: {channel: manifest}}."""
+    errors = []
+    for product, manifests in sorted(products.items()):
+        for channel, manifest in sorted(manifests.items()):
+            for entry in manifest["entries"]:
+                for bundle in entry.get("bundles", []):
+                    label = f"manifests/{product}/{channel}.json: {entry['version']} {entry['platform']}"
+                    what = f"{bundle['product']} {bundle['version']}"
+                    # The universal macOS build serves both architectures.
+                    platforms = [entry["platform"]]
+                    if entry["platform"].endswith("-apple-darwin"):
+                        platforms.append("universal-apple-darwin")
+                    all_entries = [
+                        e for m in products.get(bundle["product"], {}).values() for e in m["entries"]
+                    ]
+                    listed = [
+                        e for e in all_entries
+                        if e["version"] == bundle["version"] and e["platform"] in platforms
+                    ]
+                    if not listed:
+                        errors.append(f"{label}: no {bundle['product']} manifest lists {what} for this platform")
+                        continue
+                    withdrawn = {e["sha256"] for e in all_entries if e["status"] != "active"}
+                    if entry["status"] == "active" and any(
+                        e["status"] != "active" or e["sha256"] in withdrawn for e in listed
+                    ):
+                        errors.append(f"{label}: active, but bundles {what} which is withdrawn")
     return errors
 
 
@@ -76,7 +114,7 @@ def history_errors(old, new):
             errors.append(f"{label}: entry removed; mark it withdrawn instead")
             continue
         fixed = ("product", "channel", "asset_name", "url", "sha256", "attestation")
-        if any(now[k] != entry[k] for k in fixed):
+        if any(now[k] != entry[k] for k in fixed) or now.get("bundles") != entry.get("bundles"):
             errors.append(f"{label}: a published entry was rewritten")
         if entry["status"] == "withdrawn" and now["status"] != "withdrawn":
             errors.append(f"{label}: a withdrawn entry cannot be reactivated")
@@ -115,6 +153,7 @@ def main():
         failures += [f"{path}: {e}" for e in errors]
     for product, manifests in sorted(valid.items()):
         failures += [f"manifests/{product}: {e}" for e in cross_channel_errors(manifests)]
+    failures += bundle_errors(valid)
     for failure in failures:
         print(failure, file=sys.stderr)
     print(f"{len(expected & found)} manifests checked, {len(failures)} problems")

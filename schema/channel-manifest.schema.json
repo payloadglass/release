@@ -55,7 +55,24 @@
           }
         },
         "status": { "enum": ["active", "withdrawn"] },
-        "withdrawn_reason": { "type": "string", "minLength": 1 }
+        "withdrawn_reason": { "type": "string", "minLength": 1 },
+        "bundles": {
+          "description": "Components inside the archive. Their files must equal those of the named release listed in that product's manifests for the same platform.",
+          "type": "array",
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["product", "version"],
+            "properties": {
+              "product": { "const": "sis" },
+              "version": { "$ref": "#/$defs/version" }
+            }
+          }
+        }
+      },
+      "dependentSchemas": {
+        "bundles": { "properties": { "product": { "const": "estate" } } }
       },
       "if": { "properties": { "status": { "const": "withdrawn" } } },
       "then": { "required": ["withdrawn_reason"] }
