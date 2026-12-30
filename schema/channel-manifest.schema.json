@@ -31,12 +31,14 @@
         "channel": { "$ref": "#/$defs/channel" },
         "version": { "$ref": "#/$defs/version" },
         "platform": {
+          "description": "Every value has a supported install path: install/install.sh for Linux and Darwin, the manual verification in README.md for Windows.",
           "enum": [
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
             "universal-apple-darwin",
             "aarch64-apple-darwin",
-            "x86_64-apple-darwin"
+            "x86_64-apple-darwin",
+            "x86_64-pc-windows-msvc"
           ]
         },
         "asset_name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },

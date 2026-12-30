@@ -32,6 +32,8 @@ https://raw.githubusercontent.com/payloadglass/release/main/manifests/<product>/
 
 ## Install (Linux and macOS)
 
+On Windows, [verify by hand](#verify-by-hand).
+
 Needs `curl`, `python3`, `sha256sum` or `shasum`, and a recent [GitHub CLI](https://cli.github.com)
 logged in with `gh auth login`.
 
@@ -65,13 +67,38 @@ with nothing else on that line. The installer checks the new binary against the 
 before installing it, and checks the installed one to refuse a downgrade. A release that does not
 meet this cannot be installed.
 
+## Platforms
+
+Every platform a manifest may list has one supported install path:
+
+| `platform` | archive | install path |
+|---|---|---|
+| `x86_64-unknown-linux-gnu` | `.tar.gz` | `install.sh` |
+| `aarch64-unknown-linux-gnu` | `.tar.gz` | `install.sh` |
+| `universal-apple-darwin` | `.tar.gz` | `install.sh` |
+| `aarch64-apple-darwin` | `.tar.gz` | `install.sh` |
+| `x86_64-apple-darwin` | `.tar.gz` | `install.sh` |
+| `x86_64-pc-windows-msvc` | `.zip` | [verify by hand](#verify-by-hand) |
+
 ## Verify by hand
 
-Manifests list Linux and macOS only, the platforms the installer can select. For sis on Windows use
-[`payloadglass/sis-release`](https://github.com/payloadglass/sis-release).
+This is the install path for Windows, and works anywhere. Take the entry for your platform from the
+channel's manifest. Check that `status` is `active` in **every** channel of the product that lists
+that version and platform, and do not replace a newer version unless you mean to. Download `url`,
+check the digest and the attestation, and extract only if both pass.
 
-Take the entry for your platform from the manifest, check `status` is `active` in every channel of
-the product that lists that version and platform, download `url`, then:
+Windows (PowerShell):
+
+```powershell
+(Get-FileHash -Algorithm SHA256 <asset_name>).Hash.ToLower()   # must equal the entry's sha256
+gh attestation verify <asset_name> --repo payloadglass/release `
+  --signer-workflow payloadglass/release/.github/workflows/attest.yml `
+  --source-ref refs/tags/<product>-v<version>
+if ($LASTEXITCODE -ne 0) { throw "attestation not verified: do not install" }
+Expand-Archive <asset_name> -DestinationPath <new-empty-directory>
+```
+
+Linux and macOS (use `shasum -a 256` where there is no `sha256sum`):
 
 ```sh
 sha256sum <asset_name>     # must equal the entry's sha256

@@ -93,6 +93,8 @@ main() {
     Linux/aarch64 | Linux/arm64) platform="aarch64-unknown-linux-gnu" ;;
     Darwin/x86_64) platform="universal-apple-darwin x86_64-apple-darwin" ;;
     Darwin/arm64 | Darwin/aarch64) platform="universal-apple-darwin aarch64-apple-darwin" ;;
+    MINGW* | MSYS* | CYGWIN* | Windows*)
+      die "this installer does not support Windows. Follow 'Verify by hand' in https://github.com/$REPO#verify-by-hand" ;;
     *) die "unsupported platform $(uname -s)/$(uname -m)" ;;
   esac
 

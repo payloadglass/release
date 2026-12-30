@@ -539,13 +539,57 @@ class VersionContract(Case):
         self.assertRefused(self.install("sis", "stable"), "cannot tell which sis version")
 
 
+WINDOWS = "x86_64-pc-windows-msvc"
+
+
 class Platforms(unittest.TestCase):
-    def test_the_schema_allows_exactly_what_the_installer_can_select(self):
+    def test_every_schema_platform_has_a_documented_install_path(self):
         selected = set()
         for line in INSTALL.read_text().splitlines():
             if line.strip().endswith(";;") and 'platform="' in line:
                 selected.update(line.split('platform="')[1].split('"')[0].split())
-        self.assertEqual(set(SCHEMA["$defs"]["entry"]["properties"]["platform"]["enum"]), selected)
+        documented = {}
+        for line in (ROOT / "README.md").read_text().splitlines():
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if line.startswith("| `") and len(cells) == 3:
+                documented[cells[0].strip("`")] = cells[2]
+        self.assertEqual(set(SCHEMA["$defs"]["entry"]["properties"]["platform"]["enum"]), set(documented))
+        self.assertEqual(selected, {p for p, path in documented.items() if path == "`install.sh`"})
+        self.assertEqual({WINDOWS}, set(documented) - selected)
+
+
+class Windows(Case):
+    def add_windows_entry(self, version="0.74.0"):
+        linux = self.publish("sis", version)
+        name = f"sis-v{version}-{WINDOWS}.zip"
+        entry = dict(linux, platform=WINDOWS, asset_name=name,
+                     url=f"{DOWNLOAD}/sis-v{version}/{name}", sha256="1" * 64)
+        # First, so that an installer that took any entry for the version would take this one.
+        self.manifests[("sis", "stable")]["entries"].insert(0, entry)
+        self.save("sis")
+        return entry
+
+    def test_a_manifest_with_a_windows_entry_validates(self):
+        self.add_windows_entry()
+        self.assertEqual(
+            validator.check(self.manifests[("sis", "stable")], "sis", "stable", SCHEMA), [])
+
+    def test_install_sh_ignores_it(self):
+        self.add_windows_entry()
+        self.assertInstalls(self.install("sis", "stable"))
+        self.assertEqual(self.installed("sis"), "sis 0.74.0")
+
+    def test_install_sh_refuses_to_run_on_windows(self):
+        self.add_windows_entry()
+        for system in ("MINGW64_NT-10.0-19045", "MSYS_NT-10.0", "CYGWIN_NT-10.0"):
+            with self.subTest(system=system):
+                uname = self.bin / "uname"
+                uname.write_text(f"#!/bin/sh\n[ \"$1\" = -s ] && echo {system} || echo x86_64\n")
+                uname.chmod(0o755)
+                result = self.install("sis", "stable")
+                self.assertRefused(result, "does not support Windows")
+                self.assertIn("payloadglass/release#verify-by-hand", result.stderr)
+                self.assertFalse(self.dest.exists())
 
 
 class ReleaseAssets(Case):
